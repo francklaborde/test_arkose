@@ -112,6 +112,63 @@ class LLMClient:
 
         self._history.append({"role": "assistant", "content": "".join(chunks)})
 
+    # ------------------------------------------------------------------
+    # Tool-calling (agentic loop)
+    # ------------------------------------------------------------------
+
+    def _messages_with_system(self) -> list[dict]:
+        messages = []
+        if self._system:
+            messages.append({"role": "system", "content": self._system})
+        messages.extend(self._history)
+        return messages
+
+    def chat_tools(self, user_message: str, tools: list[dict] | None = None) -> tuple:
+        """Append a user message, run one LLM round with optional tools.
+        Returns (content, tool_calls) where tool_calls is a list of
+        {"id", "name", "arguments"} (arguments = raw JSON string).
+        """
+        self._history.append({"role": "user", "content": user_message})
+        return self.call_round(tools)
+
+    def call_round(self, tools: list[dict] | None = None) -> tuple:
+        """One LLM round on the current history (no new user message).
+        Used to continue the agentic loop after add_tool_results()."""
+        kwargs = {}
+        if tools:
+            kwargs["tools"] = tools
+        response = self._client.chat.completions.create(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            messages=self._messages_with_system(),
+            **kwargs,
+        )
+        msg = response.choices[0].message
+        tool_calls = []
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                tool_calls.append({
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments or "",
+                })
+        assistant = {"role": "assistant", "content": msg.content or ""}
+        if tool_calls:
+            assistant["tool_calls"] = [
+                {"id": tc["id"], "type": "function",
+                 "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                for tc in tool_calls
+            ]
+        self._history.append(assistant)
+        return (msg.content, tool_calls)
+
+    def add_tool_results(self, results: list[dict]) -> None:
+        """Append tool results to history.
+        results: [{"tool_call_id": str, "content": str}]."""
+        for r in results:
+            self._history.append({"role": "tool", "tool_call_id": r["tool_call_id"], "content": r["content"]})
+
     def call_once(self, system: str, user_message: str) -> str:
         """
         Single stateless call — does NOT affect history.

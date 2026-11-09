@@ -162,6 +162,59 @@ class ClimbingCoach:
             raise RuntimeError("Call start_session() before chat().")
         yield from self.llm.chat_stream(message)
 
+    # ------------------------------------------------------------------
+    # Agentic loop (tool-calling)
+    # ------------------------------------------------------------------
+
+    def chat_agent(
+        self,
+        message: str,
+        tools: list[dict],
+        tool_map: dict,
+        max_rounds: int = 4,
+    ) -> dict:
+        """
+        Run the tool loop: user message -> LLM round -> tool execution -> ...
+        until the model answers in plain text or max_rounds is reached.
+
+        tools: OpenAI-format tool schemas. tool_map: {tool name: callable}.
+        Tool outputs must stay compact (cheap models hallucinate on large
+        tool results). Returns {"reply": str, "rounds": [{"tool", "arguments",
+        "result"}]} so callers can log/inspect what the model did.
+        """
+        if not self.profile:
+            raise RuntimeError("No profile loaded. Load one with ClimberProfile.load().")
+        trace: list[dict] = []
+        text, tool_calls = self.llm.chat_tools(message, tools=tools or None)
+        for _ in range(max_rounds):
+            if not tool_calls:
+                break
+            results = []
+            for tc in tool_calls:
+                fn = tool_map.get(tc["name"])
+                args = None
+                if fn is None:
+                    result = f"Outil inconnu : {tc['name']}. Outils disponibles : {', '.join(tool_map)}"
+                else:
+                    try:
+                        args = json.loads(tc["arguments"] or "{}")
+                    except json.JSONDecodeError as e:
+                        result = f"Arguments JSON invalides ({e}) — réessaie avec un JSON valide."
+                    if args is not None:
+                        try:
+                            result = str(fn(**args))
+                        except TypeError as e:
+                            result = f"Arguments invalides pour {tc['name']} : {e}"
+                        except Exception as e:
+                            result = f"Échec de l'outil {tc['name']} : {e}"
+                trace.append({"tool": tc["name"], "arguments": args, "result": result})
+                results.append({"tool_call_id": tc["id"], "content": result})
+            self.llm.add_tool_results(results)
+            text, tool_calls = self.llm.call_round(tools or None)
+        if tool_calls:
+            text = text or "(limite de tours d'outils atteinte sans réponse finale)"
+        return {"reply": text or "", "rounds": trace}
+
     def sync_now(self) -> None:
         """Manually trigger a sync, regardless of auto_sync setting."""
         if not self._stats_builder or not self.profile:
