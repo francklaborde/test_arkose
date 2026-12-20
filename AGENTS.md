@@ -4,7 +4,7 @@ Climbing-coach PWA (UI in French), single-user: a FastAPI app that streams LLM c
 
 ## Layout
 - `climbing_coach/server.py` is the real app: FastAPI backend plus a static PWA (`chat.html`, `sw.js`, `manifest.json` in the same dir). Root `main.py` is an unused uv stub; root `*.ipynb` files are scratch notebooks, not part of the app.
-- `climbing_coach/src/` is the library: `coach.py` (`ClimbingCoach` orchestrator — the class to touch for behavior changes), `climbing_coach.py` (re-export facade only), `climbing_stats.py` (SQLite stats), `coaching_prompts.py` (coaching/plan prompts), `llm_client.py` (OpenAI-compatible LLM wrapper; swap providers here), `sboulder_collector.py` (WebSocket sync → SQLite), `climber_profile.py` (profile model).
+- `climbing_coach/src/` is the library: `coach.py` (`ClimbingCoach` orchestrator + `chat_agent` tool loop — the class to touch for behavior changes), `coach_tools.py` (the agent tools: capped DB reads, notes memory, plans — new tools go here), `climbing_coach.py` (re-export facade only), `climbing_stats.py` (SQLite stats), `coaching_prompts.py` (plan model; the old pre-agent prompts are dormant), `llm_client.py` (OpenAI-compatible LLM wrapper incl. tool-calling; swap providers here), `sboulder_collector.py` (WebSocket sync → SQLite), `climber_profile.py` (profile model). Agent memory persists in `database/coach_notes.json` and `database/coach_plans.json`.
 - `database/` holds local data: `climbing.db` (tables: boulders, ascents, comments, sync_log; the users/magic_links/auth_sessions tables are inert leftovers from the removed magic-link auth) and JSON profiles. Gym names are slugs like `arkose/montmartre`.
 
 ## Running the server

@@ -9,7 +9,7 @@ load_dotenv()
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi import HTTPException, BackgroundTasks
+from fastapi import HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uuid
@@ -122,15 +122,15 @@ def chat(req: ChatRequest):
     return {"reply": reply}
 
 @app.post("/session/chat/stream")
-def chat_stream(req: ChatRequest, background_tasks: BackgroundTasks):
+def chat_stream(req: ChatRequest):
     coach = sessions.get(req.session_id)
     if not coach:
         raise HTTPException(status_code=404, detail="unknown session, call /session/start first")
-    background_tasks.add_task(coach.maybe_generate_plan)
+    # Plans are generated explicitly by the agent via the save_plan tool —
+    # the UI's /session/plan polling picks them up as before.
     return StreamingResponse(
         _safe_stream(coach.chat_stream(req.message)),
         media_type="text/plain",
-        background=background_tasks,
     )
 
 @app.post("/session/sync")
@@ -185,6 +185,7 @@ def delete_plan(plan_id: str, session_id: str):
     coach.plans = [p for p in coach.plans if p.id != plan_id]
     if len(coach.plans) == before:
         raise HTTPException(status_code=404, detail="Plan not found")
+    coach.save_plans_to_file()
     return {"status": "ok"}
 
 @app.patch("/session/plan/{plan_id}")
@@ -203,6 +204,7 @@ def edit_plan(plan_id: str, req: PlanEditRequest, session_id: str):
         plan.blocks = [PlanBlock(**b.model_dump()) for b in req.blocks]
     if req.cooldown is not None:
         plan.cooldown = [PlanBlock(**b.model_dump()) for b in req.cooldown]
+    coach.save_plans_to_file()
     return {"status": "ok", "plan": plan.to_dict()}
 
 @app.get("/session/profile")

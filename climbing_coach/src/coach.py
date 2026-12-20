@@ -17,6 +17,7 @@ from typing import Optional
 from .climber_profile import ClimberProfile
 from .climbing_stats import ClimbingStats, StatsBuilder
 from .coaching_prompts import PlanBlock, PromptBuilder, SessionPlan
+from .coach_tools import CoachTools
 from .llm_client import LLMClient
 from .sboulder_collector import SBoulderCollector, encode_grade_level
 
@@ -62,6 +63,8 @@ class ClimbingCoach:
         self.mode: Optional[CoachMode] = None
         self.auto_sync = auto_sync
         self.plans: list[SessionPlan] = []
+        self._db_path = db_path
+        self._tools: Optional[CoachTools] = None
 
         # StatsBuilder is optional — works without a DB
         self._stats_builder: Optional[StatsBuilder] = None
@@ -113,8 +116,9 @@ class ClimbingCoach:
 
     def _prepare_session(self) -> str:
         """
-        Reset history, build the coaching system prompt, and return the
+        Reset history, build the agent system prompt, and return the
         opening trigger message. Shared by start_session() and start_session_stream().
+        Stats are no longer pre-injected — the agent fetches them via tools.
         """
         self.mode = CoachMode.COACHING
         self.llm.reset_history()
@@ -125,42 +129,43 @@ class ClimbingCoach:
             )
         if self._stats_builder and self.auto_sync:
             self.collector.sync_from_profile(self.profile)
-        stats = self._build_stats()
-        self._sync_profile_from_stats(stats)
-        system = self.prompt_builder.coaching_system(self.profile, stats)
-        self.llm.set_system(system)
-        name = self.profile.name or "grimpeur"
-        # Keep the trigger minimal — the system prompt already contains all
-        # the stats context. Let the coach decide what to highlight.
-        recent_count = len(stats.recent_ascents) if stats else 0
-        if recent_count:
-            return f"Bonjour coach, c'est {name}."
-        return f"Bonjour coach, c'est {name}. Pas encore de stats disponibles."
+        self._sync_profile_from_stats(self._build_stats())
+        if self._db_path:
+            self.load_plans_from_file()
+        self._tools = CoachTools(self)
+        self.llm.set_system(self._tools.system_prompt())
+        return f"Bonjour coach, c'est {self.profile.name or 'grimpeur'}."
+
+    def _agent_reply(self, message: str) -> str:
+        """Run the tool loop for one user message, return the final reply."""
+        return self.chat_agent(message, self._tools.schemas, self._tools.tool_map)["reply"]
 
     def start_session(self) -> str:
         """
-        Reset history, build system prompt, send opening message.
-        Returns the coach's opening line.
+        Reset history, build the agent system prompt, and send the opening
+        message through the tool loop. Returns the coach's opening line.
         """
         opening_trigger = self._prepare_session()
-        return self.llm.chat(opening_trigger)
+        return self._agent_reply(opening_trigger)
 
     def start_session_stream(self):
-        """Same as start_session(), but yields the opening line incrementally."""
+        """Same as start_session(); yields the opening line once the tool
+        rounds are done (the reply arrives as one chunk)."""
         opening_trigger = self._prepare_session()
-        yield from self.llm.chat_stream(opening_trigger)
+        yield self._agent_reply(opening_trigger)
 
     def chat(self, message: str) -> str:
-        """Send a message and get the coach's reply."""
+        """Send a message and get the coach's reply (agent loop)."""
         if self.mode is None:
             raise RuntimeError("Call start_session() before chat().")
-        return self.llm.chat(message)
+        return self._agent_reply(message)
 
     def chat_stream(self, message: str):
-        """Send a message and yield the coach's reply incrementally."""
+        """Send a message, run the agent loop, yield the final reply.
+        Tool rounds happen before the reply, so it arrives in one chunk."""
         if self.mode is None:
             raise RuntimeError("Call start_session() before chat().")
-        yield from self.llm.chat_stream(message)
+        yield self._agent_reply(message)
 
     # ------------------------------------------------------------------
     # Agentic loop (tool-calling)
@@ -245,6 +250,34 @@ class ClimbingCoach:
     # ------------------------------------------------------------------
     # Session plan
     # ------------------------------------------------------------------
+
+    @property
+    def plans_file(self) -> Path:
+        return self.profile_path.parent / "coach_plans.json"
+
+    def load_plans_from_file(self) -> None:
+        """Load persisted plans into self.plans (keeps saved ids/timestamps)."""
+        if not self.plans_file.exists():
+            self.plans = []
+            return
+        try:
+            raw = json.loads(self.plans_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            self.plans = []
+            return
+        plans = []
+        for d in raw:
+            p = SessionPlan.from_dict(d)
+            p.id = d.get("id") or p.id
+            p.generated_at = d.get("generated_at") or p.generated_at
+            plans.append(p)
+        self.plans = plans
+
+    def save_plans_to_file(self) -> None:
+        self.plans_file.write_text(
+            json.dumps([p.to_dict() for p in self.plans], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
     def maybe_generate_plan(self) -> list[SessionPlan]:
         """
