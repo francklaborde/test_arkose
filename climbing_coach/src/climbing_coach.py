@@ -4,13 +4,13 @@ climbing_coach.py
 Backward-compatible facade. The implementation is split across:
 
   climbing_stats.py    — StatsBuilder, ClimbingStats, RouteTypeStat, RecentAscent
-  coaching_prompts.py  — PromptBuilder, PlanBlock, SessionPlan
+  coaching_prompts.py  — PlanBlock, SessionPlan
   llm_client.py        — LLMClient
-  coach.py             — ClimbingCoach, CoachMode
+  coach.py             — ClimbingCoach
 
 Kept as a thin re-export so existing imports keep working unchanged, e.g.:
 
-    from climbing_coach import ClimbingCoach, CoachMode
+    from climbing_coach import ClimbingCoach
     from climber_profile import ClimberProfile
 
     profile = ClimberProfile.load("franck.json")
@@ -21,13 +21,13 @@ Kept as a thin re-export so existing imports keep working unchanged, e.g.:
 """
 
 from .climbing_stats import ClimbingStats, RecentAscent, RouteTypeStat, StatsBuilder
-from .coaching_prompts import PlanBlock, PromptBuilder, SessionPlan
+from .coaching_prompts import PlanBlock, SessionPlan
 from .llm_client import LLMClient
-from .coach import ClimbingCoach, CoachMode
+from .coach import ClimbingCoach
 
 __all__ = [
     "ClimbingStats", "RouteTypeStat", "RecentAscent", "StatsBuilder",
-    "PlanBlock", "SessionPlan", "PromptBuilder",
+    "PlanBlock", "SessionPlan",
     "LLMClient",
-    "CoachMode", "ClimbingCoach",
+    "ClimbingCoach",
 ]

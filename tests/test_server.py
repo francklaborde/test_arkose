@@ -20,8 +20,7 @@ class FakeCoach:
     """Minimal stand-in for ClimbingCoach, implementing just what server.py
     touches. Tests override individual attributes/methods as needed."""
 
-    def __init__(self, mode=None, profile=None):
-        self.mode = mode
+    def __init__(self, profile=None):
         self.profile = profile
         self.plans = []
         self._sync_error = None
@@ -39,9 +38,6 @@ class FakeCoach:
 
     def chat_stream(self, message):
         yield "Réponse"
-
-    def maybe_generate_plan(self):
-        return []
 
     def available_gyms(self):
         return ["arkose/nation", "arkose/montmartre"]

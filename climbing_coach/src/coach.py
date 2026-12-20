@@ -1,36 +1,27 @@
 """
 coach.py
 --------
-CoachMode and ClimbingCoach — the top-level orchestrator and the only
-class most callers interact with directly (see climbing_coach.py for
-the stable import path).
+ClimbingCoach — the top-level orchestrator and the only class most
+callers interact with directly (see climbing_coach.py for the stable
+import path).
 """
 
 from __future__ import annotations
 
 import logging
 import json
-from enum import Enum
 from pathlib import Path
 from typing import Optional
 
 from .climber_profile import ClimberProfile
 from .climbing_stats import ClimbingStats, StatsBuilder
-from .coaching_prompts import PlanBlock, PromptBuilder, SessionPlan
+from .coaching_prompts import SessionPlan
 from .coach_tools import CoachTools
 from .llm_client import LLMClient
 from .sboulder_collector import SBoulderCollector, encode_grade_level
 
 log = logging.getLogger("climbing_coach")
 log.addHandler(logging.NullHandler())
-
-
-# ---------------------------------------------------------------------------
-# Mode
-# ---------------------------------------------------------------------------
-
-class CoachMode(Enum):
-    COACHING = "coaching"       # regular coaching session
 
 
 # ---------------------------------------------------------------------------
@@ -59,8 +50,6 @@ class ClimbingCoach:
         self.llm = llm
         self.profile = profile
         self.profile_path = Path(profile_path)
-        self.prompt_builder = PromptBuilder()
-        self.mode: Optional[CoachMode] = None
         self.auto_sync = auto_sync
         self.plans: list[SessionPlan] = []
         self._db_path = db_path
@@ -96,20 +85,6 @@ class ClimbingCoach:
         llm = LLMClient.openrouter(api_key=api_key, model=model, **llm_kwargs)
         return cls(llm=llm, profile=profile, db_path=db_path, profile_path=profile_path, auto_sync=auto_sync)
 
-    @classmethod
-    def from_openai(
-        cls,
-        api_key: str,
-        model: str = "gpt-4o-mini",
-        profile: Optional[ClimberProfile] = None,
-        db_path: Optional[str | Path] = None,
-        profile_path: str | Path = "climber_profile.json",
-        auto_sync: bool = False,
-        **llm_kwargs,
-    ) -> "ClimbingCoach":
-        llm = LLMClient.openai(api_key=api_key, model=model, **llm_kwargs)
-        return cls(llm=llm, profile=profile, db_path=db_path, profile_path=profile_path, auto_sync=auto_sync)
-
     # ------------------------------------------------------------------
     # Session lifecycle
     # ------------------------------------------------------------------
@@ -120,7 +95,6 @@ class ClimbingCoach:
         opening trigger message. Shared by start_session() and start_session_stream().
         Stats are no longer pre-injected — the agent fetches them via tools.
         """
-        self.mode = CoachMode.COACHING
         self.llm.reset_history()
 
         if not self.profile:
@@ -156,14 +130,14 @@ class ClimbingCoach:
 
     def chat(self, message: str) -> str:
         """Send a message and get the coach's reply (agent loop)."""
-        if self.mode is None:
+        if self._tools is None:
             raise RuntimeError("Call start_session() before chat().")
         return self._agent_reply(message)
 
     def chat_stream(self, message: str):
         """Send a message, run the agent loop, yield the final reply.
         Tool rounds happen before the reply, so it arrives in one chunk."""
-        if self.mode is None:
+        if self._tools is None:
             raise RuntimeError("Call start_session() before chat().")
         yield self._agent_reply(message)
 
@@ -279,47 +253,6 @@ class ClimbingCoach:
             encoding="utf-8",
         )
 
-    def maybe_generate_plan(self) -> list[SessionPlan]:
-        """
-        One-shot call that inspects the recent conversation and extracts any NEW
-        concrete training session(s) as SessionPlan objects, appended to
-        self.plans. Already-known plan titles are passed back to the model so
-        it doesn't re-extract them — safe to call after every coaching turn.
-        """
-        if self.mode != CoachMode.COACHING:
-            return []
-
-        transcript = self._history_to_transcript(last_n=8)
-        known_titles = [
-            f"{p.program_title + ' — ' if p.program_title else ''}{p.title}"
-            for p in self.plans
-        ]
-        raw = self.llm.call_once(
-            system=self.prompt_builder.plan_system(self.profile, known_plans=known_titles),
-            user_message=f"Conversation récente :\n\n{transcript}",
-        )
-
-        clean = raw.strip()
-        if clean.startswith("```"):
-            clean = clean.split("```")[1]
-            if clean.startswith("json"):
-                clean = clean[4:]
-        clean = clean.strip()
-
-        try:
-            data = json.loads(clean)
-        except json.JSONDecodeError:
-            log.warning("Plan extraction returned invalid JSON, ignoring")
-            return []
-
-        new_plans = []
-        for plan_data in data.get("plans") or []:
-            plan = SessionPlan.from_dict(plan_data)
-            self.plans.append(plan)
-            new_plans.append(plan)
-            log.info("Session plan added: %r", plan.title)
-        return new_plans
-
     def available_gyms(self) -> list[str]:
         """Gym slugs known to the DB — the only valid values for profile.gyms."""
         if not self._stats_builder:
@@ -356,15 +289,6 @@ class ClimbingCoach:
             user_id=self.profile.sboulder_user_id,
             gyms=self.profile.gyms or None,
             min_level=min_level
-        )
-
-    def _history_to_transcript(self, last_n: Optional[int] = None) -> str:
-        history = self.llm.history
-        if last_n:
-            history = history[-last_n:]
-        return "\n\n".join(
-            f"{'Coach' if m['role'] == 'assistant' else 'Grimpeur'} : {m['content']}"
-            for m in history
         )
 
     def close(self):

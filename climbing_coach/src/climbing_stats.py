@@ -75,7 +75,7 @@ class RecentAscent:
 class ClimbingStats:
     """
     All computed stats for one climber, ready to be rendered into a prompt.
-    Built by StatsBuilder, consumed by PromptBuilder.
+    Built by StatsBuilder, consumed by the agent tools (coach_tools.py) and the API.
     """
     user_id: str
     gyms: list[str]

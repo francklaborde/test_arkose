@@ -169,22 +169,6 @@ class LLMClient:
         for r in results:
             self._history.append({"role": "tool", "tool_call_id": r["tool_call_id"], "content": r["content"]})
 
-    def call_once(self, system: str, user_message: str) -> str:
-        """
-        Single stateless call — does NOT affect history.
-        Used for extraction and other one-shot tasks.
-        """
-        response = self._client.chat.completions.create(
-            model=self.model,
-            max_tokens=2048,
-            temperature=0.1,   # low temp for structured extraction
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user",   "content": user_message},
-            ],
-        )
-        return response.choices[0].message.content
-
     # ------------------------------------------------------------------
     # Factory methods for common providers
     # ------------------------------------------------------------------
@@ -197,23 +181,3 @@ class LLMClient:
             model=model,
             **kwargs,
         )
-
-    @classmethod
-    def openai(cls, api_key: str, model: str = "gpt-4o-mini", **kwargs) -> "LLMClient":
-        return cls(
-            api_key=api_key,
-            base_url="https://api.openai.com/v1",
-            model=model,
-            **kwargs,
-        )
-
-    @classmethod
-    def groq(cls, api_key: str, model: str = "llama-3.1-8b-instant", **kwargs) -> "LLMClient":
-        return cls(
-            api_key=api_key,
-            base_url="https://api.groq.com/openai/v1",
-            model=model,
-            **kwargs,
-        )
-
-

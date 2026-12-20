@@ -4,12 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Climbing Coach</title>
-  <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#111111">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Climbing Coach">
-  <link rel="apple-touch-icon" href="/icon-192.png">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/9.1.6/marked.min.js"></script>
   <style>
     body { font-family: -apple-system, sans-serif; margin: 0; padding: 0; background: #111; color: #eee; }
@@ -285,6 +279,7 @@ async function startSession() {
     updateLastSync(res.headers.get("X-Last-Sync"));
 
     await streamIntoBubble(res, typingEl, myToken);
+    if (myToken === sessionToken) await seedKnownPlans();
   } catch (e) {
     if (myToken !== sessionToken) return; // superseded — ignore the abort error
     typingEl.remove();
@@ -543,31 +538,31 @@ async function loadPlan() {
 // --- Plan proposals (inline in chat) ---
 const knownPlanIds = new Set();
 
-// Plan extraction (maybe_generate_plan) is a full extra LLM call that runs as a
-// background task after the chat reply has already streamed in, so it can easily
-// take several seconds longer than the reply itself — keep polling for a while
-// rather than giving up after one or two quick checks.
-const PLAN_POLL_INTERVAL_MS = 2000;
-const PLAN_POLL_MAX_ATTEMPTS = 20; // ~40s of coverage
+async function fetchPlans() {
+  const res = await fetch(`/session/plan?session_id=${sessionId}`);
+  if (!res.ok) throw new Error("bad response");
+  return (await res.json()).plans || [];
+}
 
-async function checkForNewPlans(attempt = 0) {
+// Plans already saved on disk when the session opens are not "new" — mark them
+// known so they don't pop up as proposals after the first message.
+async function seedKnownPlans() {
   try {
-    const res = await fetch(`/session/plan?session_id=${sessionId}`);
-    if (res.ok) {
-      const data = await res.json();
-      const newPlans = (data.plans || []).filter(p => !knownPlanIds.has(p.id));
-      if (newPlans.length) {
-        newPlans.forEach(p => {
-          knownPlanIds.add(p.id);
-          addPlanProposal(p);
-        });
-        return;
-      }
-    }
+    (await fetchPlans()).forEach(p => knownPlanIds.add(p.id));
   } catch (e) {}
-  if (attempt < PLAN_POLL_MAX_ATTEMPTS) {
-    setTimeout(() => checkForNewPlans(attempt + 1), PLAN_POLL_INTERVAL_MS);
-  }
+}
+
+// The agent saves plans with its save_plan tool inside the tool loop, so any new
+// plan already exists once the reply has streamed in — one fetch is enough.
+async function checkForNewPlans() {
+  try {
+    (await fetchPlans())
+      .filter(p => !knownPlanIds.has(p.id))
+      .forEach(p => {
+        knownPlanIds.add(p.id);
+        addPlanProposal(p);
+      });
+  } catch (e) {}
 }
 
 function addPlanProposal(plan) {
@@ -1052,10 +1047,6 @@ document.getElementById("tabChat").onclick = () => showTab("chat");
 document.getElementById("tabStats").onclick = () => showTab("stats");
 document.getElementById("tabPlan").onclick = () => showTab("plan");
 document.getElementById("tabProfile").onclick = () => showTab("profile");
-
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js");
-}
 
 startSession();
 </script>

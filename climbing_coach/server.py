@@ -10,12 +10,11 @@ load_dotenv()
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi import HTTPException
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uuid
 from typing import Optional
 
-from src.climbing_coach import ClimbingCoach, CoachMode, PlanBlock
+from src.climbing_coach import ClimbingCoach, PlanBlock
 from src.climber_profile import ClimberProfile
 from src.sboulder_collector import setup_logging
 
@@ -126,8 +125,8 @@ def chat_stream(req: ChatRequest):
     coach = sessions.get(req.session_id)
     if not coach:
         raise HTTPException(status_code=404, detail="unknown session, call /session/start first")
-    # Plans are generated explicitly by the agent via the save_plan tool —
-    # the UI's /session/plan polling picks them up as before.
+    # Plans are saved by the agent's save_plan tool inside the tool loop, so
+    # they already exist when the stream ends; the UI fetches /session/plan once.
     return StreamingResponse(
         _safe_stream(coach.chat_stream(req.message)),
         media_type="text/plain",
@@ -258,5 +257,3 @@ def update_sboulder_id(req: SboulderIdRequest):
         raise HTTPException(status_code=404, detail="Session not found")
     _set_sboulder_user_id(coach, req.sboulder_user_id)
     return {"status": "ok"}
-
-app.mount("/", StaticFiles(directory=Path(__file__).parent), name="static")
