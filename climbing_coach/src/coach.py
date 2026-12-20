@@ -10,18 +10,30 @@ from __future__ import annotations
 
 import logging
 import json
+import threading
 from pathlib import Path
 from typing import Optional
 
 from .climber_profile import ClimberProfile
 from .climbing_stats import ClimbingStats, StatsBuilder
-from .coaching_prompts import SessionPlan
 from .coach_tools import CoachTools
+from .grades import encode_grade_level
 from .llm_client import LLMClient
-from .sboulder_collector import SBoulderCollector, encode_grade_level
+from .models import SyncError
+from .plan_store import PlanStore
+from .sboulder_collector import SBoulderCollector
 
 log = logging.getLogger("climbing_coach")
 log.addHandler(logging.NullHandler())
+
+ROUND_LIMIT_RESULT = (
+    "Limite d'appels d'outils atteinte : non exécuté. "
+    "Réponds maintenant avec les informations déjà obtenues."
+)
+
+
+# One sync at a time, even when a new session replaces one that is still syncing.
+_sync_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -51,18 +63,21 @@ class ClimbingCoach:
         self.profile = profile
         self.profile_path = Path(profile_path)
         self.auto_sync = auto_sync
-        self.plans: list[SessionPlan] = []
-        self._db_path = db_path
+        self.plans = PlanStore(self.profile_path.parent / "coach_plans.json")
         self._tools: Optional[CoachTools] = None
+        self._state_lock = threading.Lock()  # guards the two flags below
+        self._syncing = False
+        self._closing = False
 
         # StatsBuilder is optional — works without a DB
-        self._stats_builder: Optional[StatsBuilder] = None
+        self.stats_builder: Optional[StatsBuilder] = None
+        self.collector: Optional[SBoulderCollector] = None
         if db_path and Path(db_path).exists():
             self.collector = SBoulderCollector(
                 user_id=self.profile.sboulder_user_id if self.profile else None,
                 db_path=db_path
             )
-            self._stats_builder = StatsBuilder(db_path)
+            self.stats_builder = StatsBuilder(db_path)
             log.info("StatsBuilder ready (db=%s)", db_path)
         elif db_path:
             log.warning("DB path %s not found — stats will be unavailable", db_path)
@@ -101,11 +116,12 @@ class ClimbingCoach:
             raise ValueError(
                 "No profile loaded. Load one with ClimberProfile.load()."
             )
-        if self._stats_builder and self.auto_sync:
-            self.collector.sync_from_profile(self.profile)
+        if self.stats_builder and self.auto_sync:
+            try:
+                self.collector.sync_from_profile(self.profile)
+            except SyncError as e:  # start anyway, on the data we have
+                log.warning("Auto-sync incomplete: %s", e)
         self._sync_profile_from_stats(self._build_stats())
-        if self._db_path:
-            self.load_plans_from_file()
         self._tools = CoachTools(self)
         self.llm.set_system(self._tools.system_prompt())
         return f"Bonjour coach, c'est {self.profile.name or 'grimpeur'}."
@@ -154,7 +170,9 @@ class ClimbingCoach:
     ) -> dict:
         """
         Run the tool loop: user message -> LLM round -> tool execution -> ...
-        until the model answers in plain text or max_rounds is reached.
+        until the model answers in plain text. After max_rounds, pending calls
+        are refused and the model gets one last round without tools, so the
+        history never ends on an unanswered tool call (providers reject that).
 
         tools: OpenAI-format tool schemas. tool_map: {tool name: callable}.
         Tool outputs must stay compact (cheap models hallucinate on large
@@ -170,37 +188,74 @@ class ClimbingCoach:
                 break
             results = []
             for tc in tool_calls:
-                fn = tool_map.get(tc["name"])
-                args = None
-                if fn is None:
-                    result = f"Outil inconnu : {tc['name']}. Outils disponibles : {', '.join(tool_map)}"
-                else:
-                    try:
-                        args = json.loads(tc["arguments"] or "{}")
-                    except json.JSONDecodeError as e:
-                        result = f"Arguments JSON invalides ({e}) — réessaie avec un JSON valide."
-                    if args is not None:
-                        try:
-                            result = str(fn(**args))
-                        except TypeError as e:
-                            result = f"Arguments invalides pour {tc['name']} : {e}"
-                        except Exception as e:
-                            result = f"Échec de l'outil {tc['name']} : {e}"
+                args, result = self._run_tool(tc, tool_map)
                 trace.append({"tool": tc["name"], "arguments": args, "result": result})
                 results.append({"tool_call_id": tc["id"], "content": result})
             self.llm.add_tool_results(results)
             text, tool_calls = self.llm.call_round(tools or None)
         if tool_calls:
+            self.llm.add_tool_results([
+                {"tool_call_id": tc["id"], "content": ROUND_LIMIT_RESULT} for tc in tool_calls
+            ])
+            text, _ = self.llm.call_round()
             text = text or "(limite de tours d'outils atteinte sans réponse finale)"
         return {"reply": text or "", "rounds": trace}
 
-    def sync_now(self) -> None:
-        """Manually trigger a sync, regardless of auto_sync setting."""
-        if not self._stats_builder or not self.profile:
+    @staticmethod
+    def _run_tool(tool_call: dict, tool_map: dict) -> tuple[Optional[dict], str]:
+        """Run one tool call. Returns (parsed arguments, result text); every
+        failure becomes a result the model can read and recover from."""
+        name = tool_call["name"]
+        fn = tool_map.get(name)
+        if fn is None:
+            return None, f"Outil inconnu : {name}. Outils disponibles : {', '.join(tool_map)}"
+        try:
+            args = json.loads(tool_call["arguments"] or "{}")
+        except json.JSONDecodeError as e:
+            return None, f"Arguments JSON invalides ({e}) — réessaie avec un JSON valide."
+        if args is None:  # some models send "null" for a tool without arguments
+            args = {}
+        if not isinstance(args, dict):
+            return None, f"Arguments invalides pour {name} : un objet JSON est attendu."
+        try:
+            return args, str(fn(**args))
+        except TypeError as e:
+            return args, f"Arguments invalides pour {name} : {e}"
+        except Exception as e:
+            log.exception("tool %s failed", name)
+            return args, f"Échec de l'outil {name} : {e}"
+
+    def sync_now(self) -> Optional[ClimbingStats]:
+        """Manually trigger a sync, regardless of auto_sync setting. Returns the
+        fresh stats; raises SyncError if sboulder sent nothing or partial data."""
+        if not self.stats_builder or not self.profile:
             raise RuntimeError("No collector/profile configured — cannot sync.")
-        self.collector.sync_from_profile(self.profile)
-        self._sync_profile_from_stats(self._build_stats())
+        if not _sync_lock.acquire(blocking=False):
+            raise RuntimeError("une synchronisation est déjà en cours")
+        try:
+            with self._state_lock:
+                if self._closing:
+                    raise RuntimeError("session fermée")
+                self._syncing = True
+            try:
+                return self._sync_and_refresh()
+            finally:
+                with self._state_lock:
+                    self._syncing = False
+                    if self._closing:  # close() was called meanwhile
+                        self._release()
+        finally:
+            _sync_lock.release()
+
+    def _sync_and_refresh(self) -> Optional[ClimbingStats]:
         log.info("Manual sync triggered for user %s", self.profile.sboulder_user_id)
+        try:
+            self.collector.sync_from_profile(self.profile)
+        finally:  # even a partial sync may have brought new ascents
+            stats = self._build_stats()
+            if not self._closing:  # a newer session owns the profile file now
+                self._sync_profile_from_stats(stats)
+        return stats
 
     def _sync_profile_from_stats(self, stats: Optional[ClimbingStats]) -> None:
         """
@@ -222,42 +277,14 @@ class ClimbingCoach:
             log.info("Profile levels auto-updated from stats")
 
     # ------------------------------------------------------------------
-    # Session plan
+    # Profile
     # ------------------------------------------------------------------
-
-    @property
-    def plans_file(self) -> Path:
-        return self.profile_path.parent / "coach_plans.json"
-
-    def load_plans_from_file(self) -> None:
-        """Load persisted plans into self.plans (keeps saved ids/timestamps)."""
-        if not self.plans_file.exists():
-            self.plans = []
-            return
-        try:
-            raw = json.loads(self.plans_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            self.plans = []
-            return
-        plans = []
-        for d in raw:
-            p = SessionPlan.from_dict(d)
-            p.id = d.get("id") or p.id
-            p.generated_at = d.get("generated_at") or p.generated_at
-            plans.append(p)
-        self.plans = plans
-
-    def save_plans_to_file(self) -> None:
-        self.plans_file.write_text(
-            json.dumps([p.to_dict() for p in self.plans], indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
 
     def available_gyms(self) -> list[str]:
         """Gym slugs known to the DB — the only valid values for profile.gyms."""
-        if not self._stats_builder:
+        if not self.stats_builder:
             return []
-        return self._stats_builder._all_gyms()
+        return self.stats_builder.all_gyms()
 
     def save_profile(self, path: Optional[str | Path] = None) -> None:
         """Save the current profile to JSON."""
@@ -278,19 +305,31 @@ class ClimbingCoach:
     # ------------------------------------------------------------------
 
     def _build_stats(self) -> Optional[ClimbingStats]:
-        if not self._stats_builder or not self.profile or not self.profile.sboulder_user_id:
+        if not self.stats_builder or not self.profile or not self.profile.sboulder_user_id:
             return None
         
         min_level = None
         if self.profile.current_flash_level_arkose:
             min_level = encode_grade_level(self.profile.current_flash_level_arkose)
 
-        return self._stats_builder.build(
+        return self.stats_builder.build(
             user_id=self.profile.sboulder_user_id,
             gyms=self.profile.gyms or None,
             min_level=min_level
         )
 
-    def close(self):
-        if self._stats_builder:
-            self._stats_builder.close()
+    def close(self) -> None:
+        """Release the DB connections. The coach is unusable afterwards. If a
+        sync is running, it finishes first and then releases them itself."""
+        with self._state_lock:
+            self._closing = True
+            if not self._syncing:
+                self._release()
+
+    def _release(self) -> None:
+        try:
+            if self.stats_builder:
+                self.stats_builder.close()
+        finally:
+            if self.collector:
+                self.collector.close()

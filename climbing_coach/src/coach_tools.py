@@ -2,8 +2,8 @@
 coach_tools.py
 --------------
 Tools for the agentic loop (ClimbingCoach.chat_agent): capped DB reads,
-coach memory (notes JSON) and plans (SessionPlan, in-session list backed
-by a JSON file next to the profile).
+coach memory (notes JSON) and plans (PlanStore, a JSON file next to the
+profile).
 
 Outputs are deliberately compact — small models hallucinate on large
 tool results. Schemas stay dumb-simple: one-line descriptions, defaults
@@ -12,13 +12,13 @@ everywhere, enums instead of free text where possible.
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from ._utils import write_json
 from .coaching_prompts import PlanBlock, SessionPlan
-from .sboulder_collector import (
+from .grades import (
     ROUTE_TYPE_LEAF_IDS,
     ROUTE_TYPES_FR,
     decode_grade,
@@ -31,7 +31,9 @@ MOIS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
            "août", "septembre", "octobre", "novembre", "décembre"]
 
 NOTE_SECTIONS = ["objectifs", "blessures", "conseils_recents", "memo"]
-PLAN_FIELDS = ("name", "sets", "reps", "duration_min", "rest_sec", "notes")
+PLAN_INT_FIELDS = ("sets", "duration_min", "rest_sec")
+PLAN_TEXT_FIELDS = ("name", "reps", "notes")
+MAX_PYRAMID_GRADES = 15
 
 
 def _opt_int(v) -> Optional[int]:
@@ -56,32 +58,13 @@ class CoachTools:
 
     def __init__(self, coach):
         self.coach = coach
-        self.db_path: Optional[Path] = Path(coach._db_path) if getattr(coach, "_db_path", None) else None
+        self.stats = coach.stats_builder  # None when there is no DB
         self.notes_path = Path(coach.profile_path).parent / "coach_notes.json"
-        self.gyms = self._all_gyms()
+        self.gyms = coach.available_gyms()
 
     # ------------------------------------------------------------------
     # DB helpers
     # ------------------------------------------------------------------
-
-    def _db_ready(self) -> bool:
-        return bool(self.db_path) and self.db_path.exists()
-
-    def _all_gyms(self) -> list[str]:
-        if not self._db_ready():
-            return []
-        try:
-            conn = sqlite3.connect(self.db_path)
-            rows = [r[0] for r in conn.execute("SELECT DISTINCT gym FROM boulders ORDER BY gym")]
-            conn.close()
-            return rows
-        except sqlite3.Error:
-            return []
-
-    def _db(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
 
     def _user_id(self) -> str:
         return self.coach.profile.sboulder_user_id if self.coach.profile else ""
@@ -153,7 +136,7 @@ class CoachTools:
 
     def get_recent_ascents(self, days: int = 30, gym: str = "") -> str:
         """Envois et flashs récents du grimpeur (25 max)."""
-        if not self._db_ready():
+        if not self.stats:
             return "Pas de base de données configurée."
         if gym and gym not in self.gyms:
             return f"Gym inconnue : {gym}. Gyms disponibles : {', '.join(self.gyms + [''])}"
@@ -166,11 +149,7 @@ class CoachTools:
             q += " AND b.gym = ?"
             args.append(gym)
         q += " ORDER BY a.detected_at DESC LIMIT 25"
-        conn = self._db()
-        try:
-            rows = conn.execute(q, args).fetchall()
-        finally:
-            conn.close()
+        rows = self.stats.query(q, args)
         if not rows:
             return f"Aucun envoi/flash sur les {days} derniers jours."
         out = [f"Envois & flashs des {days} derniers jours ({len(rows)} affichés) :"]
@@ -183,44 +162,37 @@ class CoachTools:
 
     def get_grade_pyramid(self, days: int = 90) -> str:
         """Répartition de ses ascensions par cotation (facile → dur)."""
-        if not self._db_ready():
+        if not self.stats:
             return "Pas de base de données configurée."
         days = self._clip_days(days)
-        conn = self._db()
-        try:
-            rows = conn.execute(
-                "SELECT b.holds_color, b.grade, "
-                "SUM(CASE WHEN a.ascent_type='send' THEN 1 ELSE 0 END) AS s, "
-                "SUM(CASE WHEN a.ascent_type='flash' THEN 1 ELSE 0 END) AS f "
-                "FROM ascents a JOIN boulders b ON b.boulder_id = a.boulder_id "
-                "WHERE a.user_id=? AND a.detected_at >= date('now', ?) "
-                "GROUP BY b.holds_color, b.grade ORDER BY b.holds_color, b.grade",
-                [self._user_id(), f"-{days} day"]).fetchall()
-        finally:
-            conn.close()
+        rows = self.stats.query(
+            "SELECT b.holds_color, b.grade, "
+            "SUM(CASE WHEN a.ascent_type='send' THEN 1 ELSE 0 END) AS s, "
+            "SUM(CASE WHEN a.ascent_type='flash' THEN 1 ELSE 0 END) AS f "
+            "FROM ascents a JOIN boulders b ON b.boulder_id = a.boulder_id "
+            "WHERE a.user_id=? AND a.detected_at >= date('now', ?) "
+            "GROUP BY b.holds_color, b.grade ORDER BY b.holds_color, b.grade",
+            [self._user_id(), f"-{days} day"])
         if not rows:
             return f"Aucune ascension sur les {days} derniers jours."
         out = [f"Pyramide par grade ({days} j), facile → dur :"]
-        for r in rows[:15]:
+        easier = len(rows) - MAX_PYRAMID_GRADES
+        if easier > 0:  # the hardest grades are the ones that matter for coaching
+            out.append(f"… {easier} grades plus faciles non affichés")
+        for r in rows[-MAX_PYRAMID_GRADES:]:
             out.append(f"- {decode_grade(r['holds_color'], r['grade'])} : {r['s']} envoi(s), {r['f']} flash")
-        if len(rows) > 15:
-            out.append(f"… et {len(rows) - 15} autres grades")
         return "\n".join(out)
 
     def get_style_breakdown(self, days: int = 90) -> str:
         """Répartition de ses ascents par type de prise/mouvement (forces/faiblesses)."""
-        if not self._db_ready():
+        if not self.stats:
             return "Pas de base de données configurée."
         days = self._clip_days(days)
-        conn = self._db()
-        try:
-            rows = conn.execute(
-                "SELECT b.route_types FROM ascents a "
-                "JOIN boulders b ON b.boulder_id = a.boulder_id "
-                "WHERE a.user_id=? AND a.detected_at >= date('now', ?)",
-                [self._user_id(), f"-{days} day"]).fetchall()
-        finally:
-            conn.close()
+        rows = self.stats.query(
+            "SELECT b.route_types FROM ascents a "
+            "JOIN boulders b ON b.boulder_id = a.boulder_id "
+            "WHERE a.user_id=? AND a.detected_at >= date('now', ?)",
+            [self._user_id(), f"-{days} day"])
         counts = {}
         for r in rows:
             try:
@@ -239,20 +211,17 @@ class CoachTools:
 
     def get_boulder(self, boulder_id: str) -> str:
         """Détail d'un bloc précis : cotation, types, gym, stats salle, historique du grimpeur dessus."""
-        if not self._db_ready():
+        if not self.stats:
             return "Pas de base de données configurée."
-        conn = self._db()
-        try:
-            r = conn.execute(
-                "SELECT b.*, "
-                "(SELECT COUNT(*) FROM ascents a WHERE a.boulder_id=b.boulder_id AND a.user_id=?) AS mine, "
-                "(SELECT COUNT(*) FROM ascents a WHERE a.boulder_id=b.boulder_id AND a.user_id=? AND a.ascent_type='flash') AS my_flashes "
-                "FROM boulders b WHERE b.boulder_id=?",
-                [self._user_id(), self._user_id(), boulder_id]).fetchone()
-        finally:
-            conn.close()
-        if not r:
+        rows = self.stats.query(
+            "SELECT b.*, "
+            "(SELECT COUNT(*) FROM ascents a WHERE a.boulder_id=b.boulder_id AND a.user_id=?) AS mine, "
+            "(SELECT COUNT(*) FROM ascents a WHERE a.boulder_id=b.boulder_id AND a.user_id=? AND a.ascent_type='flash') AS my_flashes "
+            "FROM boulders b WHERE b.boulder_id=?",
+            [self._user_id(), self._user_id(), boulder_id])
+        if not rows:
             return f"Aucun bloc avec l'id '{boulder_id}' en base."
+        r = rows[0]
         try:
             ids = json.loads(r["route_types"] or "[]")
         except json.JSONDecodeError:
@@ -274,15 +243,11 @@ class CoachTools:
     # ------------------------------------------------------------------
 
     def _load_notes(self) -> dict:
-        if self.notes_path.exists():
-            try:
-                return json.loads(self.notes_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                return {}
-        return {}
-
-    def _save_notes(self, notes: dict) -> None:
-        self.notes_path.write_text(json.dumps(notes, indent=2, ensure_ascii=False), encoding="utf-8")
+        """A corrupt file raises instead of reading as empty, so the next
+        write can't wipe notes that may still be recoverable."""
+        if not self.notes_path.exists():
+            return {}
+        return json.loads(self.notes_path.read_text(encoding="utf-8"))
 
     def read_notes(self, section: str = "all") -> str:
         """Mémoire du coach : objectifs de travail, suivi blessures, conseils déjà donnés."""
@@ -300,15 +265,12 @@ class CoachTools:
             return f"Section inconnue : {section}. Sections : {', '.join(NOTE_SECTIONS)}"
         content = (content or "").strip()[:1500]
         notes = self._load_notes()
-        if content:
-            notes[section] = content
-        else:
-            notes.pop(section, None)
-        self._save_notes(notes)
+        others = {k: v for k, v in notes.items() if k != section}
+        write_json(self.notes_path, {**others, section: content} if content else others)
         return f"Note '{section}' enregistrée ({len(content)} caractères)."
 
     # ------------------------------------------------------------------
-    # Plans (in-session coach.plans, backed by the JSON file)
+    # Plans (coach.plans, a PlanStore)
     # ------------------------------------------------------------------
 
     def _mk_blocks(self, arr) -> list[PlanBlock]:
@@ -316,12 +278,10 @@ class CoachTools:
         for it in (arr or []):
             if not isinstance(it, dict) or not str(it.get("name") or "").strip():
                 raise ValueError("chaque exercice doit avoir un 'name' non vide")
-            d = {}
-            for k in PLAN_FIELDS:
-                if it.get(k) is None:
-                    continue
-                d[k] = _opt_int(it[k]) if k in ("sets", "duration_min", "rest_sec") else it[k]
-            out.append(PlanBlock(**d))
+            # Models often send text fields as numbers (reps: 5).
+            texts = {k: str(it[k]) for k in PLAN_TEXT_FIELDS if it.get(k) is not None}
+            numbers = {k: _opt_int(it.get(k)) for k in PLAN_INT_FIELDS}
+            out.append(PlanBlock(**texts, **numbers))
         return out
 
     def save_plan(self, title=None, blocks=None, warmup=None, cooldown=None,
@@ -348,19 +308,18 @@ class CoachTools:
             cooldown=cool,
             total_duration_min=_opt_int(total_duration_min),
         )
-        self.coach.plans.append(plan)
-        self.coach.save_plans_to_file()
+        total = self.coach.plans.add(plan)
         n = len(warm) + len(main) + len(cool)
         msg = f"Plan « {plan.title} » enregistré — {n} exercices"
         if plan.program_title:
             msg += f" (programme « {plan.program_title} », séance {plan.session_index or '?'}/{plan.session_total or '?'})"
         if plan.total_duration_min:
             msg += f", ~{plan.total_duration_min} min"
-        return msg + f". Total : {len(self.coach.plans)} plans."
+        return msg + f". Total : {total} plans."
 
     def read_plan(self) -> str:
         """Plans enregistrés (séances/programmes) — à lire avant de construire du nouveau training."""
-        plans = self.coach.plans
+        plans = self.coach.plans.load()
         if not plans:
             return "Aucun plan enregistré pour l'instant."
         shown = plans[-8:]

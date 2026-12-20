@@ -1,0 +1,164 @@
+"""Tests for CoachTools and coach cleanup against a small real SQLite database."""
+import json
+import sqlite3
+
+import pytest
+
+from climbing_coach.src._utils import _now_iso
+from climbing_coach.src.boulder_db import BoulderDB
+from climbing_coach.src.climber_profile import ClimberProfile
+from climbing_coach.src.coach import ClimbingCoach
+from climbing_coach.src.coach_tools import CoachTools
+from climbing_coach.src.models import Boulder
+
+USER = "u1"
+CRIMP, CORE = 28, 38
+ASCENT_LIMIT = 25
+
+
+def make_coach(tmp_path, db_path=None):
+    return ClimbingCoach(
+        llm=None,
+        profile=ClimberProfile(sboulder_user_id=USER),
+        db_path=db_path,
+        profile_path=tmp_path / "profile.json",
+    )
+
+
+@pytest.fixture
+def coach(tmp_path):
+    db_path = tmp_path / "climbing.db"
+    db = BoulderDB(db_path)
+    now = _now_iso()
+    for i in range(ASCENT_LIMIT + 5):
+        gym = "arkose/nation" if i % 2 else "arkose/montmartre"
+        db.upsert_boulder(Boulder(
+            boulder_id=f"b{i}", gym=gym, grade="3", holds_color=6,
+            route_types=[CRIMP, CORE], route_setter=["Léa"],
+        ), now)
+        db.record_ascent(f"b{i}", USER, "flash" if i == 0 else "send", now)
+    db.close()
+    coach = make_coach(tmp_path, db_path)
+    yield coach
+    coach.close()
+
+
+def test_gyms_come_from_one_sorted_source(coach):
+    expected = ["arkose/montmartre", "arkose/nation"]
+    assert coach.available_gyms() == expected
+    assert CoachTools(coach).gyms == expected
+
+
+def test_recent_ascents_are_capped(coach):
+    out = CoachTools(coach).get_recent_ascents()
+    assert out.count("\n- ") == ASCENT_LIMIT
+    assert "rouge 3 barres" in out
+
+
+def test_recent_ascents_filter_by_gym_and_reject_unknown_gym(coach):
+    tools = CoachTools(coach)
+    assert "montmartre" not in tools.get_recent_ascents(gym="arkose/nation")
+    assert "Gym inconnue" in tools.get_recent_ascents(gym="arkose/nope")
+
+
+def test_pyramid_style_and_boulder_detail(coach):
+    tools = CoachTools(coach)
+    assert "29 envoi(s), 1 flash" in tools.get_grade_pyramid()
+    assert "Gainage : 30" in tools.get_style_breakdown()
+    assert "1 ascension(s), dont 1 flash" in tools.get_boulder("b0")
+    assert "Aucun bloc" in tools.get_boulder("nope")
+
+
+def test_data_tools_explain_when_there_is_no_database(tmp_path):
+    tools = CoachTools(make_coach(tmp_path))
+    for out in (tools.get_recent_ascents(), tools.get_grade_pyramid(),
+                tools.get_style_breakdown(), tools.get_boulder("b0")):
+        assert out == "Pas de base de données configurée."
+
+
+def test_save_plan_persists_and_read_plan_shows_it(tmp_path):
+    coach = make_coach(tmp_path)
+    tools = CoachTools(coach)
+
+    out = tools.save_plan(title="Force", blocks=[{"name": "Tractions", "sets": "3", "reps": "5"}])
+
+    assert "Total : 1 plans" in out
+    assert "Tractions · 3x · 5" in tools.read_plan()
+    assert [p.title for p in make_coach(tmp_path).plans.load()] == ["Force"]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"title": "", "blocks": [{"name": "Tractions"}]},
+    {"title": "Force", "blocks": []},
+    {"title": "Force", "blocks": [{"sets": 3}]},
+])
+def test_save_plan_rejects_invalid_plans(tmp_path, kwargs):
+    coach = make_coach(tmp_path)
+    assert "Plan invalide" in CoachTools(coach).save_plan(**kwargs)
+    assert coach.plans.load() == []
+
+
+def test_close_releases_both_database_connections(coach):
+    coach.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        coach.available_gyms()
+    with pytest.raises(sqlite3.ProgrammingError):
+        coach.collector.db.last_sync("arkose/nation")
+
+
+def test_close_works_without_a_database(tmp_path):
+    make_coach(tmp_path).close()
+
+
+def test_pyramid_keeps_the_hardest_grades(tmp_path):
+    db_path = tmp_path / "climbing.db"
+    db = BoulderDB(db_path)
+    now = _now_iso()
+    for i in range(18):  # 3 colours x 6 grades, from jaune 1 to bleu 6
+        db.upsert_boulder(Boulder(f"b{i}", "arkose/nation", str(i % 6 + 1), holds_color=3 + i // 6), now)
+        db.record_ascent(f"b{i}", USER, "send", now)
+    db.close()
+    coach = make_coach(tmp_path, db_path)
+
+    out = CoachTools(coach).get_grade_pyramid()
+    coach.close()
+
+    assert out.splitlines()[-1].startswith("- bleu 6 barres")
+    assert "3 grades plus faciles" in out
+    assert "jaune 3" not in out and "jaune 4" in out
+
+
+def test_notes_round_trip_and_erase(tmp_path):
+    tools = CoachTools(make_coach(tmp_path))
+    tools.write_notes("blessures", "doigt")
+    tools.write_notes("memo", "ok")
+    assert "doigt" in tools.read_notes() and "doigt" not in tools.read_notes("memo")
+    tools.write_notes("blessures", "")
+    assert "doigt" not in tools.read_notes()
+
+
+def test_corrupt_notes_are_never_overwritten(tmp_path):
+    tools = CoachTools(make_coach(tmp_path))
+    tools.notes_path.write_text('{"blessures": "doi', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        tools.write_notes("memo", "x")
+    assert tools.notes_path.read_text(encoding="utf-8") == '{"blessures": "doi'
+
+
+def test_save_plan_turns_numbers_into_text(tmp_path):
+    coach = make_coach(tmp_path)
+    CoachTools(coach).save_plan(title="Force", blocks=[{"name": "Tractions", "reps": 5, "sets": 3}])
+    block = coach.plans.load()[0].blocks[0]
+    assert (block.reps, block.sets, block.notes) == ("5", 3, "")
+
+
+def test_get_profile_lists_active_injuries_only(tmp_path):
+    coach = make_coach(tmp_path)
+    coach.profile = ClimberProfile.from_dict({
+        "gyms": ["arkose/nation"], "age": 30, "current_redpoint_level_arkose": "rouge 3 barres",
+        "injuries": [{"description": "doigt", "active": True, "avoid": ["crimps"]},
+                     {"description": "genou", "active": False}],
+    })
+    out = CoachTools(coach).get_profile()
+    assert "doigt (éviter : crimps)" in out and "redpoint rouge 3 barres" in out
+    assert "genou" not in out

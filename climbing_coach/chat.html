@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Climbing Coach</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/9.1.6/marked.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/9.1.6/marked.min.js" integrity="sha512-pmjEJQ7CveksANaAKdCJZMig7eAcCFFzE1b5XnlnxdB/vU3AOStJ5SF7w4tFuqskuU31ETnAaWTYRQOYg2WHKw==" crossorigin="anonymous"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.5.2/purify.min.js" integrity="sha512-Ox8gQkEexuV60jcMycUagqMSuE+FDd0q2wwmovMYZNjWF3MmftpvKmdw++mtptUELiIUlQJMJ5G8P0RQ9Ju0Zg==" crossorigin="anonymous"></script>
   <style>
     body { font-family: -apple-system, sans-serif; margin: 0; padding: 0; background: #111; color: #eee; }
     #chat { padding: 12px; padding-bottom: 90px; }
@@ -160,6 +161,48 @@
 let sessionId = null;
 const chatEl = document.getElementById("chat");
 
+// Everything inserted through innerHTML goes through one of these two: plans
+// and replies come from the LLM, the rest is free text.
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+function renderMarkdown(text) {
+  if (!window.marked || !window.DOMPurify) return esc(text); // CDN unreachable
+  return DOMPurify.sanitize(marked.parse(text));
+}
+
+// The server keeps only the latest session, so any request can find its
+// session gone (opened in another tab, or server restarted).
+const SESSION_EXPIRED = "⏱️ Session expirée (ouverte ailleurs ou serveur redémarré).";
+class SessionExpiredError extends Error {}
+
+async function api(url, options) {
+  const res = await fetch(url, options);
+  if (res.status === 404) {
+    const data = await res.clone().json().catch(() => ({}));
+    if (data.detail === "Session not found") throw new SessionExpiredError();
+  }
+  return res;
+}
+
+function errorText(e, fallback) {
+  return e instanceof SessionExpiredError ? SESSION_EXPIRED : fallback;
+}
+
+// What a retry button should do: an expired session must be restarted first.
+function retryAction(e, action) {
+  return e instanceof SessionExpiredError ? () => startSession(action) : action;
+}
+
+function showLoadError(el, emptyId, e, fallback, reload) {
+  el.innerHTML = `<div id="${emptyId}">${errorText(e, fallback)}<br><button class="addBtn" style="margin-top:10px;">↻ Réessayer</button></div>`;
+  const btn = el.querySelector("button");
+  btn.onclick = () => {
+    btn.disabled = true;
+    retryAction(e, reload)();
+  };
+}
+
 function updateOfflineState() {
   document.body.classList.toggle("is-offline", !navigator.onLine);
 }
@@ -181,12 +224,13 @@ function addMsg(text, who) {
   const div = document.createElement("div");
   div.className = "msg " + who;
   if (who === "coach") {
-    div.innerHTML = marked.parse(text);
+    div.innerHTML = renderMarkdown(text);
   } else {
     div.textContent = text;
   }
   chatEl.appendChild(div);
   window.scrollTo(0, document.body.scrollHeight);
+  return div;
 }
 
 function addTyping() {
@@ -201,7 +245,7 @@ function addTyping() {
 function addRetryMsg(text, onRetry) {
   const div = document.createElement("div");
   div.className = "msg coach";
-  div.innerHTML = `<div>${text}</div><button class="proposalBtn retryBtn" style="margin-top:8px;">↻ Réessayer</button>`;
+  div.innerHTML = `<div>${esc(text)}</div><button class="proposalBtn retryBtn" style="margin-top:8px;">↻ Réessayer</button>`;
   div.querySelector(".retryBtn").onclick = onRetry;
   chatEl.appendChild(div);
   window.scrollTo(0, document.body.scrollHeight);
@@ -247,7 +291,7 @@ async function streamIntoBubble(res, typingEl, myToken) {
   full = full.replace("[[STREAM_ERROR]]", "").trim();
 
   if (msgDiv) {
-    msgDiv.innerHTML = full ? marked.parse(full) : "";
+    msgDiv.innerHTML = full ? renderMarkdown(full) : "";
   } else {
     typingEl.remove();
   }
@@ -258,7 +302,14 @@ async function streamIntoBubble(res, typingEl, myToken) {
   }
 }
 
-async function startSession() {
+// onReady runs once, as soon as the session exists (the coach may still be
+// writing its opening message) or the start has failed.
+async function startSession(onReady) {
+  const notifyReady = () => {
+    const callback = onReady;
+    onReady = null;
+    if (callback) callback();
+  };
   const myToken = ++sessionToken;
   if (activeAbortController) activeAbortController.abort();
   const controller = new AbortController();
@@ -277,6 +328,7 @@ async function startSession() {
     if (!res.ok) throw new Error("bad response");
     sessionId = res.headers.get("X-Session-Id");
     updateLastSync(res.headers.get("X-Last-Sync"));
+    notifyReady();
 
     await streamIntoBubble(res, typingEl, myToken);
     if (myToken === sessionToken) await seedKnownPlans();
@@ -284,6 +336,7 @@ async function startSession() {
     if (myToken !== sessionToken) return; // superseded — ignore the abort error
     typingEl.remove();
     addRetryMsg("❌ Impossible de démarrer la session (serveur injoignable ?).", () => startSession());
+    notifyReady();
   }
 }
 
@@ -292,7 +345,7 @@ async function sendMessage() {
   const sendBtn = document.getElementById("sendBtn");
   const text = input.value.trim();
   if (!text) return;
-  addMsg(text, "user");
+  const userMsg = addMsg(text, "user");
   input.value = "";
   input.disabled = true;
   sendBtn.disabled = true;
@@ -303,7 +356,7 @@ async function sendMessage() {
 
   const typingEl = addTyping();
   try {
-    const res = await fetch("/session/chat/stream", {
+    const res = await api("/session/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, message: text }),
@@ -314,8 +367,13 @@ async function sendMessage() {
   } catch (e) {
     if (myToken !== sessionToken) return; // mode was switched mid-message — ignore
     typingEl.remove();
-    addMsg("❌ Erreur de connexion, réessaie.", "coach");
     input.value = text; // don't lose what was typed
+    if (e instanceof SessionExpiredError) {
+      userMsg.remove(); // never sent
+      addRetryMsg(SESSION_EXPIRED, () => startSession());
+    } else {
+      addMsg("❌ Erreur de connexion, réessaie.", "coach");
+    }
   } finally {
     if (myToken === sessionToken) {
       input.disabled = false;
@@ -331,7 +389,7 @@ async function syncNow() {
   btn.disabled = true;
   btn.textContent = "Synchronisation...";
   try {
-    const res = await fetch("/session/sync", {
+    const res = await api("/session/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId })
@@ -346,7 +404,8 @@ async function syncNow() {
     }
   } catch (e) {
     btn.textContent = "❌ Erreur";
-    document.getElementById("lastSync").textContent = "❌ Sync échouée — vérifie ta connexion";
+    document.getElementById("lastSync").textContent = errorText(e, "❌ Sync échouée — vérifie ta connexion");
+    if (e instanceof SessionExpiredError) addRetryMsg(SESSION_EXPIRED, () => startSession(syncNow));
   }
   setTimeout(() => {
     btn.textContent = "🔄 Synchroniser";
@@ -367,7 +426,7 @@ function gradeTableHtml(byGrade) {
   const entries = Object.entries(byGrade || {});
   if (!entries.length) return "<div class='statRow'><span>Aucune donnée</span></div>";
   return entries.map(([grade, count]) =>
-    `<div class="statRow"><span>${grade}</span><span>${count}</span></div>`
+    `<div class="statRow"><span>${esc(grade)}</span><span>${esc(count)}</span></div>`
   ).join("");
 }
 
@@ -376,11 +435,11 @@ function renderStats(data) {
   el.innerHTML = `
     <div class="levelCard">
       <div class="label">Niveau actuel (redpoint)</div>
-      <div class="value">${data.current_level || "Pas encore assez de données"}</div>
+      <div class="value">${esc(data.current_level) || "Pas encore assez de données"}</div>
     </div>
     <div class="levelCard">
       <div class="label">Niveau actuel (flash)</div>
-      <div class="value">${data.current_flash_level || "Pas encore assez de données"}</div>
+      <div class="value">${esc(data.current_flash_level) || "Pas encore assez de données"}</div>
     </div>
     <div class="levelCard">
       <div class="label">Total</div>
@@ -401,13 +460,12 @@ async function loadStats() {
   const el = document.getElementById("statsView");
   el.innerHTML = "<div id='statsEmpty'>Chargement...</div>";
   try {
-    const res = await fetch(`/session/stats?session_id=${sessionId}`);
+    const res = await api(`/session/stats?session_id=${sessionId}`);
     if (!res.ok) throw new Error("bad response");
     const data = await res.json();
     renderStats(data);
   } catch (e) {
-    el.innerHTML = "<div id='statsEmpty'>❌ Impossible de charger les stats<br><button class='addBtn' id='statsRetryBtn' style='margin-top:10px;'>↻ Réessayer</button></div>";
-    document.getElementById("statsRetryBtn").onclick = loadStats;
+    showLoadError(el, "statsEmpty", e, "❌ Impossible de charger les stats", loadStats);
   }
 }
 
@@ -419,9 +477,9 @@ function planItemHtml(item) {
   if (item.duration_min) meta.push(`${item.duration_min} min`);
   if (item.rest_sec) meta.push(`repos ${item.rest_sec}s`);
   return `<div class="planItem">
-    <div>${item.name}</div>
-    ${meta.length ? `<div class="meta">${meta.join(" · ")}</div>` : ""}
-    ${item.notes ? `<div class="meta">${item.notes}</div>` : ""}
+    <div>${esc(item.name)}</div>
+    ${meta.length ? `<div class="meta">${esc(meta.join(" · "))}</div>` : ""}
+    ${item.notes ? `<div class="meta">${esc(item.notes)}</div>` : ""}
   </div>`;
 }
 
@@ -443,10 +501,10 @@ function renderPlanCard(plan) {
       <summary>
         <span class="chevron">▸</span>
         <div class="planCardTitle">
-          <div class="value">${plan.title}</div>
-          ${summaryBits.length ? `<div class="meta">${summaryBits.join(" · ")}</div>` : ""}
+          <div class="value">${esc(plan.title)}</div>
+          ${summaryBits.length ? `<div class="meta">${esc(summaryBits.join(" · "))}</div>` : ""}
         </div>
-        <button class="planDeleteBtn" data-plan-id="${plan.id}">✕</button>
+        <button class="planDeleteBtn" data-plan-id="${esc(plan.id)}">✕</button>
       </summary>
       <div class="planCardBody">
         ${planSectionHtml("Échauffement", plan.warmup)}
@@ -466,7 +524,7 @@ function renderPlanGroup(programTitle, plans) {
       <summary>
         <span class="chevron">▸</span>
         <div class="planCardTitle">
-          <div class="value">${programTitle}</div>
+          <div class="value">${esc(programTitle)}</div>
           <div class="meta">${plans.length} séance${plans.length > 1 ? "s" : ""}</div>
         </div>
       </summary>
@@ -514,10 +572,19 @@ function renderPlan(plans) {
   });
 }
 
+// Resolves only if the plan is really gone (already deleted counts).
+async function removePlan(planId) {
+  const res = await api(`/session/plan/${planId}?session_id=${sessionId}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error("bad response");
+}
+
 async function deletePlan(planId) {
   try {
-    await fetch(`/session/plan/${planId}?session_id=${sessionId}`, { method: "DELETE" });
-  } catch (e) {}
+    await removePlan(planId);
+  } catch (e) {
+    showLoadError(document.getElementById("planView"), "planEmpty", e, "❌ Impossible de supprimer la séance", loadPlan);
+    return;
+  }
   loadPlan();
 }
 
@@ -525,13 +592,12 @@ async function loadPlan() {
   const el = document.getElementById("planView");
   el.innerHTML = "<div id='planEmpty'>Chargement...</div>";
   try {
-    const res = await fetch(`/session/plan?session_id=${sessionId}`);
+    const res = await api(`/session/plan?session_id=${sessionId}`);
     if (!res.ok) throw new Error("bad response");
     const data = await res.json();
     renderPlan(data.plans);
   } catch (e) {
-    el.innerHTML = "<div id='planEmpty'>❌ Impossible de charger le plan<br><button class='addBtn' id='planRetryBtn' style='margin-top:10px;'>↻ Réessayer</button></div>";
-    document.getElementById("planRetryBtn").onclick = loadPlan;
+    showLoadError(el, "planEmpty", e, "❌ Impossible de charger le plan", loadPlan);
   }
 }
 
@@ -539,7 +605,7 @@ async function loadPlan() {
 const knownPlanIds = new Set();
 
 async function fetchPlans() {
-  const res = await fetch(`/session/plan?session_id=${sessionId}`);
+  const res = await api(`/session/plan?session_id=${sessionId}`);
   if (!res.ok) throw new Error("bad response");
   return (await res.json()).plans || [];
 }
@@ -580,8 +646,8 @@ function renderProposalView(wrapper, plan) {
   wrapper.innerHTML = `
     <div class="proposalHeader">📋 Nouveau plan proposé — tu en penses quoi ?</div>
     <div class="planCardTitle">
-      <div class="value">${plan.title}</div>
-      ${summaryBits.length ? `<div class="meta">${summaryBits.join(" · ")}</div>` : ""}
+      <div class="value">${esc(plan.title)}</div>
+      ${summaryBits.length ? `<div class="meta">${esc(summaryBits.join(" · "))}</div>` : ""}
     </div>
     ${planSectionHtml("Échauffement", plan.warmup)}
     ${planSectionHtml("Séance", plan.blocks)}
@@ -593,7 +659,7 @@ function renderProposalView(wrapper, plan) {
     </div>
   `;
   wrapper.querySelector(".acceptBtn").onclick = () => {
-    wrapper.innerHTML = `<div class="proposalHeader">✅ Plan « ${plan.title} » ajouté à ton programme — tu le retrouves dans l'onglet Plan.</div>`;
+    wrapper.innerHTML = `<div class="proposalHeader">✅ Plan « ${esc(plan.title)} » ajouté à ton programme — tu le retrouves dans l'onglet Plan.</div>`;
   };
   wrapper.querySelector(".editBtn").onclick = () => showPlanEditForm(wrapper, plan);
   wrapper.querySelector(".rejectBtn").onclick = () => rejectPlanProposal(wrapper, plan);
@@ -602,22 +668,31 @@ function renderProposalView(wrapper, plan) {
 async function rejectPlanProposal(wrapper, plan) {
   wrapper.innerHTML = `<div class="proposalHeader">Suppression...</div>`;
   try {
-    await fetch(`/session/plan/${plan.id}?session_id=${sessionId}`, { method: "DELETE" });
-  } catch (e) {}
-  wrapper.innerHTML = `<div class="proposalHeader">✕ Plan « ${plan.title} » refusé.</div>`;
+    await removePlan(plan.id);
+  } catch (e) {
+    showProposalError(wrapper, e, "❌ Le plan n'a pas pu être supprimé.", () => rejectPlanProposal(wrapper, plan));
+    return;
+  }
+  wrapper.innerHTML = `<div class="proposalHeader">✕ Plan « ${esc(plan.title)} » refusé.</div>`;
+}
+
+function showProposalError(wrapper, e, fallback, retry) {
+  wrapper.innerHTML = `<div class="proposalHeader">${errorText(e, fallback)}</div>
+    <div class="proposalActions"><button class="proposalBtn retryBtn">Réessayer</button></div>`;
+  wrapper.querySelector(".retryBtn").onclick = retryAction(e, retry);
 }
 
 function editableItemHtml(item) {
   const it = item || {};
   return `<div class="editItem">
-    <input class="editName" value="${(it.name || "").replace(/"/g, "&quot;")}" placeholder="Nom de l'exercice" />
+    <input class="editName" value="${esc(it.name)}" placeholder="Nom de l'exercice" />
     <div class="editRow">
-      <input class="editSets" type="number" value="${it.sets ?? ""}" placeholder="Séries" />
-      <input class="editReps" value="${(it.reps || "").replace(/"/g, "&quot;")}" placeholder="Reps" />
-      <input class="editDuration" type="number" value="${it.duration_min ?? ""}" placeholder="Min" />
-      <input class="editRest" type="number" value="${it.rest_sec ?? ""}" placeholder="Repos (s)" />
+      <input class="editSets" type="number" value="${esc(it.sets)}" placeholder="Séries" />
+      <input class="editReps" value="${esc(it.reps)}" placeholder="Reps" />
+      <input class="editDuration" type="number" value="${esc(it.duration_min)}" placeholder="Min" />
+      <input class="editRest" type="number" value="${esc(it.rest_sec)}" placeholder="Repos (s)" />
     </div>
-    <input class="editNotes" value="${(it.notes || "").replace(/"/g, "&quot;")}" placeholder="Notes" />
+    <input class="editNotes" value="${esc(it.notes)}" placeholder="Notes" />
     <button class="removeItemBtn" type="button">🗑 Retirer</button>
   </div>`;
 }
@@ -639,7 +714,7 @@ function wireEditItemRemoval(root) {
 function showPlanEditForm(wrapper, plan) {
   wrapper.innerHTML = `
     <div class="proposalHeader">✏️ Modifie le plan avant de l'accepter</div>
-    <input class="editTitle" value="${plan.title.replace(/"/g, "&quot;")}" placeholder="Titre de la séance" />
+    <input class="editTitle" value="${esc(plan.title)}" placeholder="Titre de la séance" />
     ${editSectionHtml("warmup", "Échauffement", plan.warmup)}
     ${editSectionHtml("blocks", "Séance", plan.blocks)}
     ${editSectionHtml("cooldown", "Retour au calme", plan.cooldown)}
@@ -695,18 +770,16 @@ async function savePlanEdits(wrapper, plan) {
   };
   wrapper.innerHTML = `<div class="proposalHeader">Enregistrement...</div>`;
   try {
-    const res = await fetch(`/session/plan/${plan.id}?session_id=${sessionId}`, {
+    const res = await api(`/session/plan/${plan.id}?session_id=${sessionId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error("bad response");
     const data = await res.json();
-    wrapper.innerHTML = `<div class="proposalHeader">✅ Plan « ${data.plan.title} » modifié et ajouté à ton programme.</div>`;
+    wrapper.innerHTML = `<div class="proposalHeader">✅ Plan « ${esc(data.plan.title)} » modifié et ajouté à ton programme.</div>`;
   } catch (e) {
-    wrapper.innerHTML = `<div class="proposalHeader">❌ Impossible d'enregistrer les modifications.</div>
-      <div class="proposalActions"><button class="proposalBtn retryBtn">Réessayer</button></div>`;
-    wrapper.querySelector(".retryBtn").onclick = () => showPlanEditForm(wrapper, plan);
+    showProposalError(wrapper, e, "❌ Impossible d'enregistrer les modifications.", () => showPlanEditForm(wrapper, plan));
   }
 }
 
@@ -738,8 +811,8 @@ function injuryCardHtml(inj, idx) {
       </label>
       <button class="removeBtn inj-remove">✕</button>
     </div>
-    <input type="text" class="inj-desc" placeholder="Description" value="${inj.description || ""}"/>
-    <input type="text" class="inj-avoid" placeholder="À éviter (séparé par des virgules)" value="${joinList(inj.avoid)}"/>
+    <input type="text" class="inj-desc" placeholder="Description" value="${esc(inj.description)}"/>
+    <input type="text" class="inj-avoid" placeholder="À éviter (séparé par des virgules)" value="${esc(joinList(inj.avoid))}"/>
   </div>`;
 }
 
@@ -756,7 +829,7 @@ function renderInjuries() {
 }
 
 function gymChipHtml(slug) {
-  return `<span class="gymChip">${gymLabel(slug)}<button type="button" class="gymRemoveBtn" data-gym="${slug}">×</button></span>`;
+  return `<span class="gymChip">${esc(gymLabel(slug))}<button type="button" class="gymRemoveBtn" data-gym="${esc(slug)}">×</button></span>`;
 }
 
 function renderGymAddRow() {
@@ -774,7 +847,7 @@ function renderGymAddRow() {
   el.innerHTML = `
     <select id="gymAddSelect">
       <option value="">Choisir une salle…</option>
-      ${remaining.map(g => `<option value="${g}">${gymLabel(g)}</option>`).join("")}
+      ${remaining.map(g => `<option value="${esc(g)}">${esc(gymLabel(g))}</option>`).join("")}
     </select>`;
   const select = document.getElementById("gymAddSelect");
   select.focus();
@@ -826,50 +899,50 @@ function renderProfileForm(profile) {
         </select>
       </div>
       <div class="formGrid">
-        <div class="formRow"><label>Âge</label><input type="number" id="pf_age" value="${profile.age ?? ""}"/></div>
-        <div class="formRow"><label>Taille (cm)</label><input type="number" id="pf_height_cm" value="${profile.height_cm ?? ""}"/></div>
-        <div class="formRow"><label>Envergure (cm)</label><input type="number" id="pf_wingspan_cm" value="${profile.wingspan_cm ?? ""}"/></div>
-        <div class="formRow"><label>Poids (kg)</label><input type="number" step="0.1" id="pf_weight_kg" value="${profile.weight_kg ?? ""}"/></div>
+        <div class="formRow"><label>Âge</label><input type="number" id="pf_age" value="${esc(profile.age)}"/></div>
+        <div class="formRow"><label>Taille (cm)</label><input type="number" id="pf_height_cm" value="${esc(profile.height_cm)}"/></div>
+        <div class="formRow"><label>Envergure (cm)</label><input type="number" id="pf_wingspan_cm" value="${esc(profile.wingspan_cm)}"/></div>
+        <div class="formRow"><label>Poids (kg)</label><input type="number" step="0.1" id="pf_weight_kg" value="${esc(profile.weight_kg)}"/></div>
       </div>
     </div>
 
     <div class="formSection">
       <div class="sectionTitle">Niveau</div>
-      <div class="formRow"><label>Années de grimpe</label><input type="number" step="0.5" id="pf_years_climbing" value="${profile.years_climbing ?? ""}"/></div>
-      <div class="formRow"><label>Grade de départ</label><input type="text" id="pf_started_at_level" value="${profile.started_at_level ?? ""}"/></div>
+      <div class="formRow"><label>Années de grimpe</label><input type="number" step="0.5" id="pf_years_climbing" value="${esc(profile.years_climbing)}"/></div>
+      <div class="formRow"><label>Grade de départ</label><input type="text" id="pf_started_at_level" value="${esc(profile.started_at_level)}"/></div>
       <div class="formGrid">
-        <div class="formRow"><label>Redpoint (cotation FR)</label><input type="text" id="pf_current_redpoint_grade_fr" value="${profile.current_redpoint_grade_fr ?? ""}"/></div>
-        <div class="formRow"><label>Flash (cotation FR)</label><input type="text" id="pf_current_flash_grade_fr" value="${profile.current_flash_grade_fr ?? ""}"/></div>
+        <div class="formRow"><label>Redpoint (cotation FR)</label><input type="text" id="pf_current_redpoint_grade_fr" value="${esc(profile.current_redpoint_grade_fr)}"/></div>
+        <div class="formRow"><label>Flash (cotation FR)</label><input type="text" id="pf_current_flash_grade_fr" value="${esc(profile.current_flash_grade_fr)}"/></div>
       </div>
       <div class="formGrid">
         <div class="formRow">
           <label>Redpoint (niveau Arkose)</label>
-          <input type="text" value="${profile.current_redpoint_level_arkose ?? ""}" disabled/>
+          <input type="text" value="${esc(profile.current_redpoint_level_arkose)}" disabled/>
           <div class="hint">Mis à jour auto à la sync</div>
         </div>
         <div class="formRow">
           <label>Flash (niveau Arkose)</label>
-          <input type="text" value="${profile.current_flash_level_arkose ?? ""}" disabled/>
+          <input type="text" value="${esc(profile.current_flash_level_arkose)}" disabled/>
           <div class="hint">Mis à jour auto à la sync</div>
         </div>
       </div>
-      <div class="formRow"><label>Styles préférés</label><input type="text" id="pf_preferred_styles" value="${joinList(profile.preferred_styles)}"/><div class="hint">Séparés par des virgules</div></div>
+      <div class="formRow"><label>Styles préférés</label><input type="text" id="pf_preferred_styles" value="${esc(joinList(profile.preferred_styles))}"/><div class="hint">Séparés par des virgules</div></div>
     </div>
 
     <div class="formSection">
       <div class="sectionTitle">Ressenti</div>
-      <div class="formRow"><label>Points forts</label><input type="text" id="pf_self_strengths" value="${joinList(profile.self_strengths)}"/><div class="hint">Séparés par des virgules</div></div>
-      <div class="formRow"><label>Points faibles</label><input type="text" id="pf_self_weaknesses" value="${joinList(profile.self_weaknesses)}"/><div class="hint">Séparés par des virgules</div></div>
+      <div class="formRow"><label>Points forts</label><input type="text" id="pf_self_strengths" value="${esc(joinList(profile.self_strengths))}"/><div class="hint">Séparés par des virgules</div></div>
+      <div class="formRow"><label>Points faibles</label><input type="text" id="pf_self_weaknesses" value="${esc(joinList(profile.self_weaknesses))}"/><div class="hint">Séparés par des virgules</div></div>
     </div>
 
     <div class="formSection">
       <div class="sectionTitle">Entraînement</div>
       <div class="formGrid">
-        <div class="formRow"><label>Séances/semaine</label><input type="number" id="pf_gym_sessions_per_week" value="${profile.gym_sessions_per_week ?? ""}"/></div>
-        <div class="formRow"><label>Durée séance (min)</label><input type="number" id="pf_typical_session_duration_min" value="${profile.typical_session_duration_min ?? ""}"/></div>
+        <div class="formRow"><label>Séances/semaine</label><input type="number" id="pf_gym_sessions_per_week" value="${esc(profile.gym_sessions_per_week)}"/></div>
+        <div class="formRow"><label>Durée séance (min)</label><input type="number" id="pf_typical_session_duration_min" value="${esc(profile.typical_session_duration_min)}"/></div>
       </div>
-      <div class="formRow"><label>Autres activités</label><input type="text" id="pf_other_activities" value="${joinList(profile.other_activities)}"/><div class="hint">Séparées par des virgules</div></div>
-      <div class="formRow"><label>Setup maison</label><input type="text" id="pf_home_setup" value="${joinList(profile.home_setup)}"/><div class="hint">Séparé par des virgules (ex: poutre, campus board)</div></div>
+      <div class="formRow"><label>Autres activités</label><input type="text" id="pf_other_activities" value="${esc(joinList(profile.other_activities))}"/><div class="hint">Séparées par des virgules</div></div>
+      <div class="formRow"><label>Setup maison</label><input type="text" id="pf_home_setup" value="${esc(joinList(profile.home_setup))}"/><div class="hint">Séparé par des virgules (ex: poutre, campus board)</div></div>
     </div>
 
     <div class="formSection">
@@ -880,8 +953,8 @@ function renderProfileForm(profile) {
 
     <div class="formSection">
       <div class="sectionTitle">Objectifs</div>
-      <div class="formRow"><label>Court terme</label><input type="text" id="pf_short_term_goals" value="${joinList(profile.short_term_goals)}"/><div class="hint">Séparés par des virgules</div></div>
-      <div class="formRow"><label>Long terme</label><input type="text" id="pf_long_term_goals" value="${joinList(profile.long_term_goals)}"/><div class="hint">Séparés par des virgules</div></div>
+      <div class="formRow"><label>Court terme</label><input type="text" id="pf_short_term_goals" value="${esc(joinList(profile.short_term_goals))}"/><div class="hint">Séparés par des virgules</div></div>
+      <div class="formRow"><label>Long terme</label><input type="text" id="pf_long_term_goals" value="${esc(joinList(profile.long_term_goals))}"/><div class="hint">Séparés par des virgules</div></div>
     </div>
 
     <div class="formSection">
@@ -910,7 +983,7 @@ function renderProfileForm(profile) {
 
     <div class="formSection">
       <div class="sectionTitle">Notes libres</div>
-      <div class="formRow"><textarea id="pf_notes">${profile.notes ?? ""}</textarea></div>
+      <div class="formRow"><textarea id="pf_notes">${esc(profile.notes)}</textarea></div>
     </div>
 
     <div id="profileSaveBar">
@@ -978,7 +1051,7 @@ async function saveProfile() {
     // may have changed on disk — refresh just those two fields so saving
     // the form doesn't silently revert them to a stale value.
     try {
-      const freshRes = await fetch(`/session/profile?session_id=${sessionId}`);
+      const freshRes = await api(`/session/profile?session_id=${sessionId}`);
       if (freshRes.ok) {
         const fresh = await freshRes.json();
         currentProfileRaw.current_redpoint_level_arkose = fresh.current_redpoint_level_arkose;
@@ -987,7 +1060,7 @@ async function saveProfile() {
     } catch (e) {} // non-fatal — fall back to the cached snapshot
 
     const updated = collectProfileFromForm();
-    const res = await fetch("/session/profile", {
+    const res = await api("/session/profile", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, profile: updated })
@@ -996,6 +1069,17 @@ async function saveProfile() {
     currentProfileRaw = updated;
     status.textContent = "✅ Profil enregistré";
   } catch (e) {
+    if (e instanceof SessionExpiredError) {
+      // Keep the form as typed; saving again restarts the session first.
+      status.textContent = SESSION_EXPIRED + " Enregistre à nouveau pour la relancer.";
+      btn.onclick = () => {
+        btn.onclick = saveProfile;
+        btn.disabled = true;
+        startSession(saveProfile);
+      };
+      btn.disabled = false;
+      return;
+    }
     status.textContent = "❌ Erreur lors de l'enregistrement";
   }
   btn.disabled = false;
@@ -1007,8 +1091,8 @@ async function loadProfile() {
   el.innerHTML = "<div id='profileEmpty'>Chargement...</div>";
   try {
     const [profileRes, gymsRes] = await Promise.all([
-      fetch(`/session/profile?session_id=${sessionId}`),
-      fetch(`/session/gyms?session_id=${sessionId}`),
+      api(`/session/profile?session_id=${sessionId}`),
+      api(`/session/gyms?session_id=${sessionId}`),
     ]);
     if (!profileRes.ok) throw new Error("bad response");
     const data = await profileRes.json();
@@ -1016,8 +1100,7 @@ async function loadProfile() {
     currentProfileRaw = data;
     renderProfileForm(data);
   } catch (e) {
-    el.innerHTML = "<div id='profileEmpty'>❌ Impossible de charger le profil<br><button class='addBtn' id='profileRetryBtn' style='margin-top:10px;'>↻ Réessayer</button></div>";
-    document.getElementById("profileRetryBtn").onclick = loadProfile;
+    showLoadError(el, "profileEmpty", e, "❌ Impossible de charger le profil", loadProfile);
   }
 }
 

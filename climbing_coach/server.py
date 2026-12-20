@@ -1,25 +1,41 @@
 import inspect
 import logging
 import os
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi import HTTPException
 from pydantic import BaseModel
 import uuid
 from typing import Optional
+from urllib.parse import urlsplit
 
-from src.climbing_coach import ClimbingCoach, PlanBlock
+from src.climbing_coach import ClimbingCoach, ClimbingStats, PlanBlock
 from src.climber_profile import ClimberProfile
 from src.sboulder_collector import setup_logging
 
+def _reject_cross_site(request: Request) -> None:
+    """There is no login, so other websites open in the same browser must not
+    be able to trigger actions here (start a session, spend LLM credits)."""
+    if request.method in ("GET", "HEAD"):
+        return
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site:
+        allowed = site in ("same-origin", "none")
+    else:
+        allowed = not origin or urlsplit(origin).netloc == request.headers.get("host")
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Cross-site request refused")
+
 setup_logging()
-app = FastAPI()
+app = FastAPI(dependencies=[Depends(_reject_cross_site)])
 logger = logging.getLogger("climbing_coach")
 
 STREAM_ERROR_MARKER = "[[STREAM_ERROR]]"
@@ -50,8 +66,28 @@ if not OPENROUTER_API_KEY:
         "or set it in your environment before starting the server."
     )
 
-# In-memory session store: session_id -> ClimbingCoach instance
+# In-memory session store: session_id -> ClimbingCoach instance.
+# Single-user app: only the latest session is kept.
 sessions: dict[str, ClimbingCoach] = {}
+_sessions_lock = threading.Lock()
+
+def _replace_session(session_id: str, coach: ClimbingCoach) -> None:
+    """Make coach the only session and release the previous ones."""
+    with _sessions_lock:
+        previous = list(sessions.values())
+        sessions.clear()
+        sessions[session_id] = coach
+    for old in previous:
+        old.close()
+
+# The page recognises this exact detail to offer a restart.
+SESSION_NOT_FOUND = "Session not found"
+
+def _get_coach(session_id: str) -> ClimbingCoach:
+    coach = sessions.get(session_id)
+    if not coach:
+        raise HTTPException(status_code=404, detail=SESSION_NOT_FOUND)
+    return coach
 
 class ChatRequest(BaseModel):
     session_id: str
@@ -82,8 +118,7 @@ class SboulderIdRequest(BaseModel):
     session_id: str
     sboulder_user_id: str
 
-def _get_last_sync(coach: ClimbingCoach) -> Optional[str]:
-    stats = coach.get_stats()
+def _last_sync(stats: Optional[ClimbingStats]) -> Optional[str]:
     if not stats or not stats.last_sync:
         return None
     timestamps = [ts for ts in stats.last_sync.values() if ts]
@@ -98,10 +133,13 @@ def start_session():
         db_path=DEFAULT_DB_PATH,
         profile_path=DEFAULT_PROFILE_PATH,
     )
-    coach.profile = ClimberProfile.load_or_create(DEFAULT_PROFILE_PATH)
-
-    sessions[session_id] = coach
-    last_sync = _get_last_sync(coach)
+    try:
+        coach.profile = ClimberProfile.load_or_create(DEFAULT_PROFILE_PATH)
+        last_sync = _last_sync(coach.get_stats())
+    except Exception:
+        coach.close()
+        raise
+    _replace_session(session_id, coach)
     headers = {
         "X-Session-Id": session_id,
         "X-Last-Sync": last_sync or "",
@@ -112,19 +150,9 @@ def start_session():
         headers=headers,
     )
 
-@app.post("/session/chat")
-def chat(req: ChatRequest):
-    coach = sessions.get(req.session_id)
-    if coach is None:
-        return {"error": "unknown session, call /session/start first"}
-    reply = coach.chat(req.message)
-    return {"reply": reply}
-
 @app.post("/session/chat/stream")
 def chat_stream(req: ChatRequest):
-    coach = sessions.get(req.session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="unknown session, call /session/start first")
+    coach = _get_coach(req.session_id)
     # Plans are saved by the agent's save_plan tool inside the tool loop, so
     # they already exist when the stream ends; the UI fetches /session/plan once.
     return StreamingResponse(
@@ -133,16 +161,14 @@ def chat_stream(req: ChatRequest):
     )
 
 @app.post("/session/sync")
-async def sync_session(req: SyncRequest):
-    coach = sessions.get(req.session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
+def sync_session(req: SyncRequest):
+    coach = _get_coach(req.session_id)
     try:
-        coach.sync_now()
+        stats = coach.sync_now()
     except Exception as e:
         logger.exception("sync failed")
-        raise HTTPException(status_code=502, detail=f"Sync échouée : {e}")
-    return {"status": "ok", "last_sync": _get_last_sync(coach)}
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"status": "ok", "last_sync": _last_sync(stats)}
 
 # --- Serve the minimal chat page ---
 @app.get("/", response_class=HTMLResponse)
@@ -152,9 +178,7 @@ def index():
 
 @app.get("/session/stats")
 def get_stats(session_id: str):
-    coach = sessions.get(session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
+    coach = _get_coach(session_id)
     stats = coach.get_stats()
     if not stats:
         raise HTTPException(status_code=404, detail="No stats available")
@@ -165,66 +189,51 @@ def get_stats(session_id: str):
         "total_flashes": stats.total_flashes,
         "sends_by_grade": stats.sends_by_grade,
         "flashes_by_grade": stats.flashes_by_grade,
-        "last_sync": _get_last_sync(coach),
+        "last_sync": _last_sync(stats),
     }
 
 @app.get("/session/plan")
 def get_plan(session_id: str):
-    coach = sessions.get(session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
-    return {"plans": [p.to_dict() for p in coach.plans]}
+    coach = _get_coach(session_id)
+    return {"plans": [p.to_dict() for p in coach.plans.load()]}
 
 @app.delete("/session/plan/{plan_id}")
 def delete_plan(plan_id: str, session_id: str):
-    coach = sessions.get(session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
-    before = len(coach.plans)
-    coach.plans = [p for p in coach.plans if p.id != plan_id]
-    if len(coach.plans) == before:
+    coach = _get_coach(session_id)
+    if not coach.plans.delete(plan_id):
         raise HTTPException(status_code=404, detail="Plan not found")
-    coach.save_plans_to_file()
     return {"status": "ok"}
 
 @app.patch("/session/plan/{plan_id}")
 def edit_plan(plan_id: str, req: PlanEditRequest, session_id: str):
-    coach = sessions.get(session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
-    plan = next((p for p in coach.plans if p.id == plan_id), None)
+    coach = _get_coach(session_id)
+    changes = {"title": req.title} if req.title is not None else {}
+    for section in ("warmup", "blocks", "cooldown"):
+        edits = getattr(req, section)
+        if edits is not None:
+            changes[section] = [PlanBlock(**b.model_dump()) for b in edits]
+    plan = coach.plans.update(plan_id, **changes)
     if not plan:
         raise HTTPException(status_code=404, detail="Plan not found")
-    if req.title is not None:
-        plan.title = req.title
-    if req.warmup is not None:
-        plan.warmup = [PlanBlock(**b.model_dump()) for b in req.warmup]
-    if req.blocks is not None:
-        plan.blocks = [PlanBlock(**b.model_dump()) for b in req.blocks]
-    if req.cooldown is not None:
-        plan.cooldown = [PlanBlock(**b.model_dump()) for b in req.cooldown]
-    coach.save_plans_to_file()
     return {"status": "ok", "plan": plan.to_dict()}
 
 @app.get("/session/profile")
 def get_profile(session_id: str):
-    coach = sessions.get(session_id)
-    if not coach or not coach.profile:
-        raise HTTPException(status_code=404, detail="Session or profile not found")
+    coach = _get_coach(session_id)
+    if not coach.profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
     return coach.profile.to_dict()
 
 @app.get("/session/gyms")
 def get_available_gyms(session_id: str):
-    coach = sessions.get(session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
+    coach = _get_coach(session_id)
     return {"gyms": coach.available_gyms()}
 
 @app.put("/session/profile")
 def update_profile(req: ProfileUpdateRequest):
-    coach = sessions.get(req.session_id)
-    if not coach or not coach.profile:
-        raise HTTPException(status_code=404, detail="Session or profile not found")
+    coach = _get_coach(req.session_id)
+    if not coach.profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
     # sboulder_user_id links the profile to the DB — never let the edit form
     # overwrite it, even if the submitted payload includes it (use
     # /session/profile/sboulder-id for that).
@@ -252,8 +261,6 @@ def _set_sboulder_user_id(coach: ClimbingCoach, sboulder_user_id: str) -> None:
 def update_sboulder_id(req: SboulderIdRequest):
     """Set the Arkose+ ID manually (e.g. from the browser console on
     plus.arkose.com: Meteor.userId())."""
-    coach = sessions.get(req.session_id)
-    if not coach:
-        raise HTTPException(status_code=404, detail="Session not found")
+    coach = _get_coach(req.session_id)
     _set_sboulder_user_id(coach, req.sboulder_user_id)
     return {"status": "ok"}

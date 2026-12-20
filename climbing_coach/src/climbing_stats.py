@@ -14,10 +14,10 @@ import json
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from ._utils import _now_iso
-from .sboulder_collector import (
+from .grades import (
     ROUTE_TYPES_BY_ID,
     ROUTE_TYPE_LEAF_IDS,
     decode_grade,
@@ -94,16 +94,8 @@ class ClimbingStats:
     # Recent activity (last N ascents)
     recent_ascents: list[RecentAscent] = field(default_factory=list)
 
-    # Open boulders the user hasn't sent yet (by grade, for goal-setting)
-    # {grade: count}
-    unsent_by_grade: dict[str, int] = field(default_factory=dict)
-
     # Last sync timestamp per gym
     last_sync: dict[str, Optional[str]] = field(default_factory=dict)
-
-    # Unsent open boulders with community comments (potential projects)
-    # list of (boulder_id, grade, sents_count, comment_texts)
-    commented_projects: list[dict] = field(default_factory=list)
 
     # Individual open, unsent boulders with full detail (for direct recommendations)
     unsent_boulders: list[dict] = field(default_factory=list)
@@ -147,91 +139,61 @@ class ClimbingStats:
 
     def to_llm_context(self, max_recent: int = 10) -> str:
         """Render stats as a compact markdown block for prompt injection."""
-        lines = ["## Statistiques de grimpe"]
+        return "\n".join([
+            "## Statistiques de grimpe",
+            f"- **Total envois** : {self.total_sends} blocs ({self.total_flashes} flashés)",
+            *self._last_session_lines(),
+            *self._grade_lines("Envois par grade", self.sends_by_grade),
+            *self._grade_lines("Flashs par grade", self.flashes_by_grade),
+            *self._route_type_lines("Types de bloc les moins envoyés", self.weakest_route_types),
+            *self._route_type_lines("Types de bloc les mieux maîtrisés", self.strongest_route_types),
+            *self._unsent_lines(),
+            *self._recent_lines(max_recent),
+            *(f"- **Dernière sync {gym}** : {ts[:10] if ts else 'jamais'}"
+              for gym, ts in self.last_sync.items()),
+        ])
 
-        # Volume
-        lines.append(f"- **Total envois** : {self.total_sends} blocs "
-                     f"({self.total_flashes} flashés)")
-
-        # Time since the last ascent — important signal for how the coach
-        # should open the conversation (long break vs. active streak).
+    def _last_session_lines(self) -> list[str]:
+        # Important signal for how the coach should open the conversation
+        # (long break vs. active streak).
         days = self.days_since_last_ascent
-        if days is not None:
-            if days == 0:
-                lines.append("- **Dernière séance** : aujourd'hui")
-            elif days == 1:
-                lines.append("- **Dernière séance** : hier")
-            else:
-                lines.append(f"- **Dernière séance** : il y a {days} jours")
+        if days is None:
+            return []
+        when = {0: "aujourd'hui", 1: "hier"}.get(days, f"il y a {days} jours")
+        return [f"- **Dernière séance** : {when}"]
 
-        # Grade distribution
-        if self.sends_by_grade:
-            grade_str = ", ".join(
-                f"{g}: {c}" for g, c in sorted(self.sends_by_grade.items())
-            )
-            lines.append(f"- **Envois par grade** : {grade_str}")
+    @staticmethod
+    def _grade_lines(title: str, by_grade: dict[str, int]) -> list[str]:
+        if not by_grade:
+            return []
+        return [f"- **{title}** : " + ", ".join(f"{g}: {c}" for g, c in sorted(by_grade.items()))]
 
-        if self.flashes_by_grade:
-            flash_str = ", ".join(
-                f"{g}: {c}" for g, c in sorted(self.flashes_by_grade.items())
-            )
-            lines.append(f"- **Flashs par grade** : {flash_str}")
+    @staticmethod
+    def _route_type_lines(title: str, stats: list[RouteTypeStat]) -> list[str]:
+        if not stats:
+            return []
+        return [f"- **{title}** :", *(f"  - {s}" for s in stats[:3])]
 
-        # Route type weaknesses (top 3)
-        weak = self.weakest_route_types[:3]
-        if weak:
-            lines.append("- **Types de bloc les moins envoyés** :")
-            for s in weak:
-                lines.append(f"  - {s}")
+    def _unsent_lines(self) -> list[str]:
+        """Individual unsent boulders with links (candidates for recommendations)."""
+        if not self.unsent_boulders:
+            return []
+        lines = ["- **Voies ouvertes non envoyées (détail)** :"]
+        for b in self.unsent_boulders[:25]:
+            types = f" [{', '.join(b['route_types'])}]" if b['route_types'] else ""
+            rarity = f"réussie par {b['sents_count']} grimpeur(s) en salle" if b['sents_count'] else "aucun envoi salle enregistré"
+            lines.append(f"  - {b['grade']}{types} — {b['url']} ({rarity})")
+        return lines
 
-        # Route type strengths (top 3)
-        strong = self.strongest_route_types[:3]
-        if strong:
-            lines.append("- **Types de bloc les mieux maîtrisés** :")
-            for s in strong:
-                lines.append(f"  - {s}")
-
-        # # Unsent boulders still open
-        # if self.unsent_by_grade:
-        #     unsent_str = ", ".join(
-        #         f"{g}: {c}" for g, c in sorted(self.unsent_by_grade.items())
-        #     )
-        #     lines.append(f"- **Blocs ouverts non envoyés** : {unsent_str}")
-
-        # Individual unsent boulders with links (candidate list for recommendations)
-        if self.unsent_boulders:
-            lines.append("- **Voies ouvertes non envoyées (détail)** :")
-            for b in self.unsent_boulders[:25]:
-                types = f" [{', '.join(b['route_types'])}]" if b['route_types'] else ""
-                rarity = f"réussie par {b['sents_count']} grimpeur(s) en salle" if b['sents_count'] else "aucun envoi salle enregistré"
-                lines.append(f"  - {b['grade']}{types} — {b['url']} ({rarity})")
-                # for c in b["comments"][:1]:  # 1 seul commentaire ici, info secondaire
-                #     lines.append(f'    > commentaire communauté (info, pas un critère) : "{c}"')
-    
-        # Recent ascents with community context
-        if self.recent_ascents:
-            lines.append("- **Derniers envois** :")
-            for a in self.recent_ascents[:max_recent]:
-                lines.append(f"  - {a}")
-                for comment in a.comments[:2]:  # max 2 comments per ascent
-                    lines.append(f'    > commentaire communauté : "{comment}"')
-
-        # # Commented projects (unsent boulders with community feedback)
-        # if self.commented_projects:
-        #     lines.append("- **Projets avec commentaires communautaires** :")
-        #     for p in self.commented_projects[:5]:
-        #         rarity = f"{p['sents_count']} envois salle"
-        #         lines.append(f"  - {p['grade'] or '?'} ({rarity}) :")
-        #         for c in p["comments"][:2]:
-        #             lines.append(f'    > commentaire communauté : "{c}"')
-
-        # Last sync
-        if self.last_sync:
-            for gym, ts in self.last_sync.items():
-                date = ts[:10] if ts else "jamais"
-                lines.append(f"- **Dernière sync {gym}** : {date}")
-
-        return "\n".join(lines)
+    def _recent_lines(self, max_recent: int) -> list[str]:
+        """Recent ascents, each with at most 2 community comments."""
+        if not self.recent_ascents:
+            return []
+        lines = ["- **Derniers envois** :"]
+        for a in self.recent_ascents[:max_recent]:
+            lines.append(f"  - {a}")
+            lines += [f'    > commentaire communauté : "{comment}"' for comment in a.comments[:2]]
+        return lines
 
 
 # ---------------------------------------------------------------------------
@@ -263,68 +225,54 @@ class StatsBuilder:
         If gyms is None, includes all gyms found in the DB.
         """
         if not gyms:
-            gyms = self._all_gyms()
+            gyms = self.all_gyms()
 
-        stats = ClimbingStats(user_id=user_id, gyms=gyms)
-
-        # Sent boulder IDs for this user
         sent_ids = self._sent_ids(user_id)
         flashed_ids = self._flashed_ids(user_id)
+        recent = self._recent_ascents(user_id, recent_n)
+        for ascent in recent:
+            self._enrich(ascent)
 
-        # Volume
-        stats.total_sends   = len(sent_ids)
-        stats.total_flashes = len(flashed_ids)
-
-        # Grade distributions
-        stats.sends_by_grade   = self._grade_distribution(sent_ids)
-        stats.flashes_by_grade = self._grade_distribution(flashed_ids)
-
-        # Route type stats (per gym, then merge)
-        stats.route_type_stats = self._route_type_stats(sent_ids, gyms)
-
-        # Recent ascents
-        stats.recent_ascents = self._recent_ascents(user_id, recent_n)
-        # _recent_ascents is ordered DESC, so index 0 is the single most
-        # recent ascent regardless of the recent_n truncation.
-        stats.last_ascent_at = stats.recent_ascents[0].detected_at if stats.recent_ascents else None
-
-        # Unsent open boulders
-        stats.unsent_by_grade = self._unsent_by_grade(sent_ids, gyms)
-
-        # Unsent open boulders (individual, with url — new candidate for recommendations)
-        stats.unsent_boulders = self._unsent_boulders(sent_ids, gyms, min_level=min_level)
-
-        # Commented projects — unsent boulders that have community text comments
-        stats.commented_projects = self._commented_projects(sent_ids, gyms)
-
-        # Enrich recent ascents with send counts + comments
-        for ascent in stats.recent_ascents:
-            row = self._boulder_meta(ascent.boulder_id)
-            if row:
-                ascent.sents_count   = row["sents_count"] or 0
-                ascent.flashes_count = row["flashes_count"] or 0
-                ascent.holds_color   = row["holds_color"]
-            ascent.comments = self._boulder_comments(ascent.boulder_id)
-
-        stats.current_level       = self._current_level_arkose(user_id, "send")
-        stats.current_flash_level = self._current_level_arkose(user_id, "flash")
-
-        # Last sync per gym
-        stats.last_sync = {gym: self._last_sync(gym) for gym in gyms}
-
+        stats = ClimbingStats(
+            user_id=user_id,
+            gyms=gyms,
+            total_sends=len(sent_ids),
+            total_flashes=len(flashed_ids),
+            sends_by_grade=self._grade_distribution(sent_ids),
+            flashes_by_grade=self._grade_distribution(flashed_ids),
+            route_type_stats=self._route_type_stats(sent_ids, gyms),
+            recent_ascents=recent,
+            # Ordered newest first, so index 0 is the latest whatever recent_n is.
+            last_ascent_at=recent[0].detected_at if recent else None,
+            unsent_boulders=self._unsent_boulders(sent_ids, gyms, min_level=min_level),
+            current_level=self._current_level_arkose(user_id, "send"),
+            current_flash_level=self._current_level_arkose(user_id, "flash"),
+            last_sync={gym: self._last_sync(gym) for gym in gyms},
+        )
         log.debug("Stats built: %d sends, %d flashes for user %s",
                   stats.total_sends, stats.total_flashes, user_id)
         return stats
 
+    def _enrich(self, ascent: RecentAscent) -> None:
+        """Add the gym-wide counts and community comments to an ascent."""
+        row = self._boulder_meta(ascent.boulder_id)
+        if row:
+            ascent.sents_count = row["sents_count"] or 0
+            ascent.flashes_count = row["flashes_count"] or 0
+            ascent.holds_color = row["holds_color"]
+        ascent.comments = self._boulder_comments(ascent.boulder_id)
+
+    def query(self, sql: str, params: Sequence = ()) -> list[sqlite3.Row]:
+        """Run a read query on the shared connection (used by the agent tools)."""
+        return self._conn.execute(sql, params).fetchall()
+
+    def all_gyms(self) -> list[str]:
+        """Gym slugs present in the DB, sorted."""
+        return [r["gym"] for r in self.query("SELECT DISTINCT gym FROM boulders ORDER BY gym")]
+
     # ------------------------------------------------------------------
     # Private query helpers
     # ------------------------------------------------------------------
-
-    def _all_gyms(self) -> list[str]:
-        rows = self._conn.execute(
-            "SELECT DISTINCT gym FROM boulders"
-        ).fetchall()
-        return [r["gym"] for r in rows]
 
     def _sent_ids(self, user_id: str) -> set[str]:
         rows = self._conn.execute(
@@ -433,25 +381,6 @@ class StatsBuilder:
             ))
         return ascents
 
-    def _unsent_by_grade(
-        self, sent_ids: set[str], gyms: list[str]
-    ) -> dict[str, int]:
-        """Open boulders (no closed_at) not yet sent by the user, grouped by grade."""
-        gym_placeholders = ",".join("?" * len(gyms))
-        rows = self._conn.execute(
-            f"SELECT boulder_id, holds_color, grade FROM boulders "
-            f"WHERE gym IN ({gym_placeholders}) AND (closed_at IS NULL OR closed_at > ?)"
-            f"AND grade IS NOT NULL AND holds_color IS NOT NULL",
-            (*gyms, _now_iso()),
-        ).fetchall()
-
-        counts: dict[str, int] = {}
-        for r in rows:
-            if r["boulder_id"] not in sent_ids:
-                label = decode_grade(r["holds_color"], r["grade"])
-                counts[label] = counts.get(label, 0) + 1
-        return counts
-
     def _boulder_meta(self, boulder_id: str) -> Optional[sqlite3.Row]:
         return self._conn.execute(
             "SELECT sents_count, flashes_count, holds_color FROM boulders WHERE boulder_id=?",
@@ -472,39 +401,6 @@ class StatsBuilder:
             (boulder_id, max_comments),
         ).fetchall()
         return [r["text"] for r in rows]
-
-    def _commented_projects(
-        self, sent_ids: set[str], gyms: list[str]
-    ) -> list[dict]:
-        """
-        Unsent open boulders that have at least one meaningful community comment.
-        Sorted by gym-wide send count desc (popular routes = likely good projects).
-        """
-        gym_placeholders = ",".join("?" * len(gyms))
-        rows = self._conn.execute(
-            f"""SELECT b.boulder_id, b.grade, b.sents_count, b.flashes_count
-               FROM boulders b
-               WHERE b.gym IN ({gym_placeholders})
-                 AND (closed_at IS NULL OR closed_at > ?)
-               ORDER BY b.sents_count DESC""",
-            (*gyms, _now_iso()),
-        ).fetchall()
-
-        result = []
-        for r in rows:
-            if r["boulder_id"] in sent_ids:
-                continue
-            comments = self._boulder_comments(r["boulder_id"])
-            if not comments:
-                continue
-            result.append({
-                "boulder_id":   r["boulder_id"],
-                "grade":        r["grade"],
-                "sents_count":  r["sents_count"] or 0,
-                "flashes_count": r["flashes_count"] or 0,
-                "comments":     comments,
-            })
-        return result
 
     def _unsent_boulders(
         self, sent_ids: set[str], gyms: list[str],

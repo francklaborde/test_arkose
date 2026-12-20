@@ -38,7 +38,7 @@ class LLMClient:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self._client = OpenAI(api_key=api_key, base_url=base_url)
-        self._history: list[dict] = []    # user/assistant turns only
+        self._history: list[dict] = []    # user/assistant/tool messages
         self._system: str = ""
 
     # ------------------------------------------------------------------
@@ -56,61 +56,6 @@ class LLMClient:
     @property
     def history(self) -> list[dict]:
         return list(self._history)
-
-    # ------------------------------------------------------------------
-    # Core call
-    # ------------------------------------------------------------------
-
-    def chat(self, user_message: str) -> str:
-        """
-        Send a user message, get the assistant reply, update history.
-        Returns the assistant's text response.
-        """
-        self._history.append({"role": "user", "content": user_message})
-
-        messages = []
-        if self._system:
-            messages.append({"role": "system", "content": self._system})
-        messages.extend(self._history)
-
-        response = self._client.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            messages=messages,
-        )
-        reply = response.choices[0].message.content
-        self._history.append({"role": "assistant", "content": reply})
-        return reply
-
-    def chat_stream(self, user_message: str):
-        """
-        Send a user message, yield the assistant reply incrementally as it is
-        generated, and update history once the stream completes.
-        """
-        self._history.append({"role": "user", "content": user_message})
-
-        messages = []
-        if self._system:
-            messages.append({"role": "system", "content": self._system})
-        messages.extend(self._history)
-
-        stream = self._client.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            messages=messages,
-            stream=True,
-        )
-
-        chunks: list[str] = []
-        for event in stream:
-            delta = event.choices[0].delta.content
-            if delta:
-                chunks.append(delta)
-                yield delta
-
-        self._history.append({"role": "assistant", "content": "".join(chunks)})
 
     # ------------------------------------------------------------------
     # Tool-calling (agentic loop)
@@ -133,7 +78,8 @@ class LLMClient:
 
     def call_round(self, tools: list[dict] | None = None) -> tuple:
         """One LLM round on the current history (no new user message).
-        Used to continue the agentic loop after add_tool_results()."""
+        Used to continue the agentic loop after add_tool_results().
+        Without tools, any tool call the model still emits is ignored."""
         kwargs = {}
         if tools:
             kwargs["tools"] = tools
@@ -146,7 +92,7 @@ class LLMClient:
         )
         msg = response.choices[0].message
         tool_calls = []
-        if msg.tool_calls:
+        if tools and msg.tool_calls:
             for tc in msg.tool_calls:
                 tool_calls.append({
                     "id": tc.id,

@@ -75,7 +75,10 @@ class SessionPlan:
     def from_dict(cls, data: dict) -> "SessionPlan":
         def _blocks(key: str) -> list[PlanBlock]:
             return [PlanBlock(**b) for b in (data.get(key) or [])]
+        # Saved plans keep their identity; new ones get the dataclass defaults.
+        saved = {k: data[k] for k in ("id", "generated_at") if data.get(k)}
         return cls(
+            **saved,
             title=data.get("title") or "Séance",
             program_title=data.get("program_title") or None,
             session_index=data.get("session_index"),

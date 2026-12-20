@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from ._utils import write_json
+
 log = logging.getLogger("sboulder.profile")
 log.addHandler(logging.NullHandler())
 
@@ -299,7 +301,7 @@ class ClimberProfile:
 
     def save(self, path: str | Path = "climber_profile.json") -> None:
         path = Path(path)
-        path.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json(path, self.to_dict())
         log.info("Profile saved → %s", path.resolve())
 
     @classmethod
