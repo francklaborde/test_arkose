@@ -1,0 +1,134 @@
+{
+  "climbing_coach/manifest.json": {
+    "mtime": 1786117274.3022318,
+    "seen": 1797766611.5001903,
+    "ast_hash": "582f1e30aae73abd042c9bef83b3743e",
+    "semantic_hash": "582f1e30aae73abd042c9bef83b3743e"
+  },
+  "climbing_coach/server.py": {
+    "mtime": 1794336515.1975322,
+    "seen": 1797766611.5001903,
+    "ast_hash": "497b52d2f15ede5186a8df31740c0ae4",
+    "semantic_hash": "497b52d2f15ede5186a8df31740c0ae4"
+  },
+  "climbing_coach/src/__init__.py": {
+    "mtime": 1785854760.542259,
+    "seen": 1797766611.5001903,
+    "ast_hash": "d41d8cd98f00b204e9800998ecf8427e",
+    "semantic_hash": "d41d8cd98f00b204e9800998ecf8427e"
+  },
+  "climbing_coach/src/_utils.py": {
+    "mtime": 1787255853.9939017,
+    "seen": 1797766611.5001903,
+    "ast_hash": "7b28253c16e2632c6dd1ca516bf8fa72",
+    "semantic_hash": "7b28253c16e2632c6dd1ca516bf8fa72"
+  },
+  "climbing_coach/src/climber_profile.py": {
+    "mtime": 1786459261.0974107,
+    "seen": 1797766611.5001903,
+    "ast_hash": "c66a981af12d60c9286d37667ca5ccf2",
+    "semantic_hash": "c66a981af12d60c9286d37667ca5ccf2"
+  },
+  "climbing_coach/src/climbing_coach.py": {
+    "mtime": 1794261456.864508,
+    "seen": 1797766611.5001903,
+    "ast_hash": "c18f2e9e7e48888e0a9fb52e381c7a35",
+    "semantic_hash": "c18f2e9e7e48888e0a9fb52e381c7a35"
+  },
+  "climbing_coach/src/climbing_stats.py": {
+    "mtime": 1787256055.5666232,
+    "seen": 1797766611.5001903,
+    "ast_hash": "586740c20caba97debdb4b56d20b857e",
+    "semantic_hash": "586740c20caba97debdb4b56d20b857e"
+  },
+  "climbing_coach/src/coach.py": {
+    "mtime": 1794336497.5107858,
+    "seen": 1797766611.5001903,
+    "ast_hash": "40496deb861aacba15fa73834a419594",
+    "semantic_hash": "40496deb861aacba15fa73834a419594"
+  },
+  "climbing_coach/src/coach_tools.py": {
+    "mtime": 1794336537.3773918,
+    "seen": 1797766611.5001903,
+    "ast_hash": "cdf7bd28dc87a4eef28bfa73528bfcd0",
+    "semantic_hash": "cdf7bd28dc87a4eef28bfa73528bfcd0"
+  },
+  "climbing_coach/src/coaching_prompts.py": {
+    "mtime": 1794262235.0127625,
+    "seen": 1797766611.5001903,
+    "ast_hash": "5740453a40b69bd1b3d2cda0098791fc",
+    "semantic_hash": "5740453a40b69bd1b3d2cda0098791fc"
+  },
+  "climbing_coach/src/llm_client.py": {
+    "mtime": 1794263710.974744,
+    "seen": 1797766611.5001903,
+    "ast_hash": "3e952dba717669a8a51773ed762bbc5d",
+    "semantic_hash": "3e952dba717669a8a51773ed762bbc5d"
+  },
+  "climbing_coach/src/sboulder_collector.py": {
+    "mtime": 1787227303.2365155,
+    "seen": 1797766611.5001903,
+    "ast_hash": "4211650db43b3a000414883309d37e76",
+    "semantic_hash": "4211650db43b3a000414883309d37e76"
+  },
+  "climbing_coach/sw.js": {
+    "mtime": 1786117185.9258366,
+    "seen": 1797766611.5001903,
+    "ast_hash": "3212f319cdb62e3e547081369a7ad9bb",
+    "semantic_hash": "3212f319cdb62e3e547081369a7ad9bb"
+  },
+  "database/franck.json": {
+    "mtime": 1794265078.3553298,
+    "seen": 1797766611.5001903,
+    "ast_hash": "3309ec826f8c3e67a0d09af4cfb6d0d9",
+    "semantic_hash": "3309ec826f8c3e67a0d09af4cfb6d0d9"
+  },
+  "main.py": {
+    "mtime": 1781462331.3503115,
+    "seen": 1797766611.5001903,
+    "ast_hash": "eb2ed641f36ebb99e668879ef34d506b",
+    "semantic_hash": "eb2ed641f36ebb99e668879ef34d506b"
+  },
+  "pyproject.toml": {
+    "mtime": 1794261037.1988213,
+    "seen": 1797766611.5001903,
+    "ast_hash": "2ef22da1f4a2fd254d7c17b79e612481",
+    "semantic_hash": "2ef22da1f4a2fd254d7c17b79e612481"
+  },
+  "tests/conftest.py": {
+    "mtime": 1794260519.8016813,
+    "seen": 1797766611.5001903,
+    "ast_hash": "da9a80e6430c6c2004031b24789727f4",
+    "semantic_hash": "da9a80e6430c6c2004031b24789727f4"
+  },
+  "tests/test_server.py": {
+    "mtime": 1794261463.274773,
+    "seen": 1797766611.5001903,
+    "ast_hash": "13d8f8d140faf12dbff467a9e3fbfdc0",
+    "semantic_hash": "13d8f8d140faf12dbff467a9e3fbfdc0"
+  },
+  "AGENTS.md": {
+    "mtime": 1794336559.2113972,
+    "seen": 1797766611.5001903,
+    "ast_hash": "0abd04da2a20092ddcc102424170166b",
+    "semantic_hash": "0abd04da2a20092ddcc102424170166b"
+  },
+  "climbing_coach/chat.html": {
+    "mtime": 1794262440.4146369,
+    "seen": 1797766611.5001903,
+    "ast_hash": "aec83eea96285b0a6d44400b4b46dd5d",
+    "semantic_hash": "aec83eea96285b0a6d44400b4b46dd5d"
+  },
+  "climbing_coach/icon-192.png": {
+    "mtime": 1786117279.5166056,
+    "seen": 1797766611.5001903,
+    "ast_hash": "af631d594ca129a39d8be38f9e8cf624",
+    "semantic_hash": "af631d594ca129a39d8be38f9e8cf624"
+  },
+  "climbing_coach/icon-512.png": {
+    "mtime": 1786117282.6422682,
+    "seen": 1797766611.5001903,
+    "ast_hash": "3af9e02c9b76f5941551500f1f85a766",
+    "semantic_hash": "3af9e02c9b76f5941551500f1f85a766"
+  }
+}

@@ -1,0 +1,4 @@
+# Machine-local graphify state (interpreter path, absolute scan root, extraction cache)
+.graphify_python
+.graphify_root
+cache/
