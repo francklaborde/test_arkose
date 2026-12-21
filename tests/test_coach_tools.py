@@ -207,6 +207,68 @@ def test_find_boulders_is_exposed_to_the_agent(wall):
     assert "find_boulders" in tools.system_prompt()
 
 
+def test_gym_info_reads_a_hand_written_file(coach):
+    tools = CoachTools(coach)
+    tools.gym_info_path.write_text(json.dumps({
+        "arkose/nation": {"equipement": ["Moonboard 40°", "poutre"], "poids": "haltères 2-30 kg", "notes": ""},
+        "arkose/montmartre": {"notes": "petite salle"},
+    }), encoding="utf-8")
+
+    one = tools.get_gym_info("arkose/nation")
+    assert "Moonboard 40°, poutre" in one and "haltères 2-30 kg" in one
+    assert "montmartre" not in one and "notes" not in one  # empty fields are hidden
+    assert "petite salle" in tools.get_gym_info()
+
+
+def test_gym_info_round_trip_through_the_agent(coach):
+    tools = CoachTools(coach)
+    assert "Aucune info" in tools.get_gym_info("arkose/nation")
+
+    tools.update_gym_info("arkose/nation", "equipement", "Kilterboard, TRX")
+    tools.update_gym_info("arkose/nation", "poids", "kettlebells 8-24 kg")
+    tools.update_gym_info("arkose/nation", "poids", "")  # empty erases the field
+
+    data = json.loads(tools.gym_info_path.read_text(encoding="utf-8"))
+    assert data == {"arkose/nation": {"equipement": "Kilterboard, TRX"}}
+
+
+def test_gym_info_rejects_unknown_gym_and_field(coach):
+    tools = CoachTools(coach)
+    assert "Gym inconnue" in tools.get_gym_info("arkose/nope")
+    assert "Gym inconnue" in tools.update_gym_info("arkose/nope", "notes", "x")
+    assert "Champ inconnu" in tools.update_gym_info("arkose/nation", "piscine", "x")
+    assert not tools.gym_info_path.exists()
+
+
+def test_corrupt_gym_info_is_never_overwritten(coach):
+    tools = CoachTools(coach)
+    tools.gym_info_path.write_text('{"arkose/nation": {"equi', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        tools.update_gym_info("arkose/nation", "notes", "x")
+    assert tools.gym_info_path.read_text(encoding="utf-8") == '{"arkose/nation": {"equi'
+
+
+@pytest.mark.parametrize("content", [
+    '{"arkose/nation": "Moonboard"}',
+    '["arkose/nation"]',
+])
+def test_badly_shaped_gym_info_gives_a_clear_error_and_is_kept(coach, content):
+    tools = CoachTools(coach)
+    tools.gym_info_path.write_text(content, encoding="utf-8")
+    for call in (lambda: tools.get_gym_info(),
+                 lambda: tools.update_gym_info("arkose/nation", "notes", "x")):
+        with pytest.raises(ValueError, match="gym_info.json mal formé"):
+            call()
+    assert tools.gym_info_path.read_text(encoding="utf-8") == content
+
+
+def test_gym_info_tools_are_exposed_to_the_agent(coach):
+    tools = CoachTools(coach)
+    names = [s["function"]["name"] for s in tools.schemas]
+    for name in ("get_gym_info", "update_gym_info"):
+        assert name in names and name in tools.tool_map and name in tools.system_prompt()
+
+
 def test_get_profile_lists_active_injuries_only(tmp_path):
     coach = make_coach(tmp_path)
     coach.profile = ClimberProfile.from_dict({

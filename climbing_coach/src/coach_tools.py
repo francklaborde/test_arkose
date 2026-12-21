@@ -14,11 +14,9 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
-from typing import Optional
 
-from ._utils import write_json
+from ._utils import _now_iso, write_json
 from .coaching_prompts import PlanBlock, SessionPlan
-from ._utils import _now_iso
 from .grades import (
     COLOR_TO_CODE_FR,
     ROUTE_TYPE_LEAF_IDS,
@@ -34,6 +32,11 @@ MOIS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
            "août", "septembre", "octobre", "novembre", "décembre"]
 
 NOTE_SECTIONS = ["objectifs", "blessures", "conseils_recents", "memo"]
+# Fields the agent may write in gym_info.json. A hand-edited file may hold
+# any other field: get_gym_info shows every non-empty one.
+GYM_INFO_FIELDS = ["equipement", "poids", "horaires", "notes"]
+MAX_GYM_INFO_FIELD = 1000
+MAX_GYM_INFO_OUTPUT = 3000
 PLAN_INT_FIELDS = ("sets", "duration_min", "rest_sec")
 PLAN_TEXT_FIELDS = ("name", "reps", "notes")
 MAX_PYRAMID_GRADES = 15
@@ -42,7 +45,7 @@ MAX_FOUND_BOULDERS = 15
 ROUTE_TYPE_BY_LABEL = {ROUTE_TYPES_FR[i]: i for i in sorted(ROUTE_TYPE_LEAF_IDS)}
 
 
-def _opt_int(v) -> Optional[int]:
+def _opt_int(v) -> int | None:
     if v in (None, "", 0):
         return None
     try:
@@ -66,6 +69,7 @@ class CoachTools:
         self.coach = coach
         self.stats = coach.stats_builder  # None when there is no DB
         self.notes_path = Path(coach.profile_path).parent / "coach_notes.json"
+        self.gym_info_path = Path(coach.profile_path).parent / "gym_info.json"
         self.gyms = coach.available_gyms()
 
     # ------------------------------------------------------------------
@@ -323,6 +327,59 @@ class CoachTools:
         return f"Note '{section}' enregistrée ({len(content)} caractères)."
 
     # ------------------------------------------------------------------
+    # Gym info (gym_info.json: {gym: {field: text or list of text}})
+    # ------------------------------------------------------------------
+
+    def _load_gym_info(self) -> dict:
+        """Like _load_notes, a corrupt file raises rather than reading as empty.
+        The file is hand-edited, so a wrong shape raises a message the agent
+        can relay (the tool loop turns exceptions into tool results)."""
+        if not self.gym_info_path.exists():
+            return {}
+        info = json.loads(self.gym_info_path.read_text(encoding="utf-8"))
+        # ValueError, not TypeError: _run_tool reports TypeError as bad tool arguments.
+        if not isinstance(info, dict):
+            raise ValueError("gym_info.json mal formé : attendu {\"arkose/salle\": {champ: valeur}}")  # noqa: TRY004
+        bad = [gym for gym, fields in info.items() if not isinstance(fields, dict)]
+        if bad:
+            raise ValueError(f"gym_info.json mal formé : {', '.join(bad)} doit être un objet {{champ: valeur}}")
+        return info
+
+    def get_gym_info(self, gym: str = "") -> str:
+        """Infos sur une salle (ou toutes) : équipement, poids, horaires, notes."""
+        if gym and gym not in self.gyms:
+            return f"Gym inconnue : {gym}. Gyms disponibles : {', '.join(self.gyms)}"
+        info = self._load_gym_info()
+        out = []
+        for name in ([gym] if gym else sorted(info)):
+            lines = []
+            for field, value in (info.get(name) or {}).items():
+                text = ", ".join(map(str, value)) if isinstance(value, list) else str(value or "")
+                if text.strip():
+                    lines.append(f"- {field} : {text.strip()}")
+            if lines:
+                out.append(f"## {name}\n" + "\n".join(lines))
+        if not out:
+            target = f"pour {gym}" if gym else "sur les salles"
+            return f"Aucune info {target} — demande au grimpeur et enregistre-la avec update_gym_info."
+        return "\n".join(out)[:MAX_GYM_INFO_OUTPUT]
+
+    def update_gym_info(self, gym: str, field: str, content: str) -> str:
+        """Enregistrer une info sur une salle (remplace le champ ; vide = efface)."""
+        if gym not in self.gyms:
+            return f"Gym inconnue : {gym}. Gyms disponibles : {', '.join(self.gyms)}"
+        if field not in GYM_INFO_FIELDS:
+            return f"Champ inconnu : {field}. Champs : {', '.join(GYM_INFO_FIELDS)}"
+        content = (content or "").strip()[:MAX_GYM_INFO_FIELD]
+        info = self._load_gym_info()
+        fields = {k: v for k, v in (info.get(gym) or {}).items() if k != field}
+        if content:
+            fields = {**fields, field: content}
+        others = {k: v for k, v in info.items() if k != gym}
+        write_json(self.gym_info_path, {**others, gym: fields} if fields else others)
+        return f"Info '{field}' de {gym} enregistrée ({len(content)} caractères)."
+
+    # ------------------------------------------------------------------
     # Plans (coach.plans, a PlanStore)
     # ------------------------------------------------------------------
 
@@ -411,6 +468,8 @@ class CoachTools:
             "get_style_breakdown": self.get_style_breakdown,
             "get_boulder": self.get_boulder,
             "find_boulders": self.find_boulders,
+            "get_gym_info": self.get_gym_info,
+            "update_gym_info": self.update_gym_info,
             "read_notes": self.read_notes,
             "write_notes": self.write_notes,
             "save_plan": self.save_plan,
@@ -467,6 +526,14 @@ class CoachTools:
                          "enum": list(COLOR_TO_CODE_FR) + [""], "default": ""},
                "include_sent": {"type": "boolean", "description": "Inclure les blocs déjà envoyés", "default": False}},
               required=["route_type"]),
+            t("get_gym_info", "Infos sur une salle : équipement, poids, horaires, notes. À lire avant de construire une séance.",
+              {"gym": {"type": "string", "description": "La salle. Vide = toutes.",
+                       "enum": self.gyms + [""], "default": ""}}),
+            t("update_gym_info", "Enregistrer une info sur une salle donnée par le grimpeur (remplace le champ).",
+              {"gym": {"type": "string", "description": "La salle", "enum": self.gyms},
+               "field": {"type": "string", "description": "Champ à écrire", "enum": GYM_INFO_FIELDS},
+               "content": {"type": "string", "description": "Contenu COMPLET du champ (garde l'existant). Vide = efface."}},
+              required=["gym", "field", "content"]),
             t("read_notes", "Mémoire du coach : objectifs de travail, suivi blessures, conseils déjà donnés.",
               {"section": {"type": "string", "description": "Section, ou 'all'",
                            "enum": NOTE_SECTIONS + ["all"], "default": "all"}}),
@@ -502,6 +569,8 @@ class CoachTools:
             "- get_style_breakdown : répartition par type de prise/mouvement (forces/faiblesses).",
             "- get_boulder : détail d'un bloc précis (son id est dans la conversation).",
             "- find_boulders : trouver des blocs au mur par type de prise/mouvement (crimp → Arquée, pinch → Pince, sloper → Plat). Vise sa couleur de niveau (get_profile) et donne le lien de chaque bloc proposé.",
+            "- get_gym_info : équipement/poids/horaires de ses salles. Appelle-le AVANT une séance pour ne proposer que des exercices faisables sur place.",
+            "- update_gym_info : quand il te décrit une salle (équipement, poids...), enregistre-le. Le champ est remplacé : relis-le d'abord et réécris-le en entier.",
             "- read_notes / write_notes : ta mémoire (conseils déjà donnés, suivi blessures, focus en cours). 1-3 lignes par section.",
             "- read_plan : les plans déjà enregistrés. Appelle-le AVANT de construire du training pour ne pas répéter ni contredire.",
             "- save_plan : dès que tu définis une séance concrète (ou un programme), enregistre-la (title + blocks requis). Même program_title pour les séances d'un même programme.",
