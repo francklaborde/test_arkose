@@ -18,11 +18,14 @@ from typing import Optional
 
 from ._utils import write_json
 from .coaching_prompts import PlanBlock, SessionPlan
+from ._utils import _now_iso
 from .grades import (
+    COLOR_TO_CODE_FR,
     ROUTE_TYPE_LEAF_IDS,
     ROUTE_TYPES_FR,
     decode_grade,
     decode_route_types,
+    sboulder_url,
 )
 
 TYPE_FR = {"send": "envoi", "flash": "flash"}
@@ -34,6 +37,9 @@ NOTE_SECTIONS = ["objectifs", "blessures", "conseils_recents", "memo"]
 PLAN_INT_FIELDS = ("sets", "duration_min", "rest_sec")
 PLAN_TEXT_FIELDS = ("name", "reps", "notes")
 MAX_PYRAMID_GRADES = 15
+MAX_FOUND_BOULDERS = 15
+# Leaf route types the agent can search by, keyed by their French label.
+ROUTE_TYPE_BY_LABEL = {ROUTE_TYPES_FR[i]: i for i in sorted(ROUTE_TYPE_LEAF_IDS)}
 
 
 def _opt_int(v) -> Optional[int]:
@@ -238,6 +244,53 @@ class CoachTools:
         L.append(f"- Toi : {r['mine']} ascension(s), dont {r['my_flashes']} flash")
         return "\n".join(L)
 
+    def find_boulders(self, route_type: str, gym: str = "", color: str = "",
+                      include_sent: bool = False) -> str:
+        """Blocs encore au mur d'un type de prise/mouvement donné (15 max)."""
+        if not self.stats:
+            return "Pas de base de données configurée."
+        type_id = ROUTE_TYPE_BY_LABEL.get(route_type)
+        if type_id is None:
+            return f"Type inconnu : {route_type}. Types : {', '.join(ROUTE_TYPE_BY_LABEL)}"
+        if gym and gym not in self.gyms:
+            return f"Gym inconnue : {gym}. Gyms disponibles : {', '.join(self.gyms)}"
+        if color and color not in COLOR_TO_CODE_FR:
+            return f"Couleur inconnue : {color}. Couleurs : {', '.join(COLOR_TO_CODE_FR)}"
+        # closed_at is the planned removal date, often set in advance: a
+        # boulder is still on the wall until that date passes.
+        q = ("SELECT b.* FROM boulders b "
+             "WHERE (b.closed_at IS NULL OR b.closed_at > ?) "
+             "AND EXISTS (SELECT 1 FROM json_each(b.route_types) WHERE value = ?)")
+        args: list = [_now_iso(), type_id]
+        if gym:
+            q += " AND b.gym = ?"
+            args.append(gym)
+        if color:
+            q += " AND b.holds_color = ?"
+            args.append(COLOR_TO_CODE_FR[color])
+        if not include_sent:
+            q += " AND NOT EXISTS (SELECT 1 FROM ascents a WHERE a.boulder_id = b.boulder_id AND a.user_id = ?)"
+            args.append(self._user_id())
+        q += " ORDER BY b.holds_color, CAST(b.grade AS INTEGER), b.gym LIMIT ?"
+        args.append(MAX_FOUND_BOULDERS)
+        rows = self.stats.query(q, args)
+        if not rows:
+            return f"Aucun bloc « {route_type} » au mur avec ces filtres."
+        out = [f"Blocs « {route_type} » au mur ({len(rows)} affichés, facile → dur) :"]
+        for r in rows:
+            try:
+                ids = json.loads(r["route_types"] or "[]")
+            except json.JSONDecodeError:
+                ids = []
+            others = decode_route_types([i for i in ids if i in ROUTE_TYPE_LEAF_IDS and i != type_id], lang="fr")
+            num = f" n°{r['boulder_num']}" if r["boulder_num"] else ""
+            line = (f"- {decode_grade(r['holds_color'], r['grade'])} · {r['gym']}{num}"
+                    f" (zone {r['zone']}) · {r['sents_count']} envois salle")
+            if others:
+                line += " · aussi : " + ", ".join(others)
+            out.append(line + f" · id {r['boulder_id']} · {sboulder_url(r['gym'], r['boulder_id'])}")
+        return "\n".join(out)
+
     # ------------------------------------------------------------------
     # Coach memory (notes JSON)
     # ------------------------------------------------------------------
@@ -357,6 +410,7 @@ class CoachTools:
             "get_grade_pyramid": self.get_grade_pyramid,
             "get_style_breakdown": self.get_style_breakdown,
             "get_boulder": self.get_boulder,
+            "find_boulders": self.find_boulders,
             "read_notes": self.read_notes,
             "write_notes": self.write_notes,
             "save_plan": self.save_plan,
@@ -404,6 +458,15 @@ class CoachTools:
             t("get_boulder", "Détail d'un bloc précis : cotation, types, stats salle, son historique dessus.",
               {"boulder_id": {"type": "string", "description": "id du bloc (ex: 'GsPdH4GTPWCwScmBg')"}},
               required=["boulder_id"]),
+            t("find_boulders", "Chercher des blocs encore au mur par type de prise/mouvement (pince, arquée, plat...), non encore envoyés par défaut.",
+              {"route_type": {"type": "string", "description": "Type recherché (Arquée = crimp, Pince = pinch, Plat = sloper)",
+                              "enum": list(ROUTE_TYPE_BY_LABEL)},
+               "gym": {"type": "string", "description": "Restreindre à une gym. Vide = toutes.",
+                       "enum": self.gyms + [""], "default": ""},
+               "color": {"type": "string", "description": "Couleur de cotation. Vide = toutes.",
+                         "enum": list(COLOR_TO_CODE_FR) + [""], "default": ""},
+               "include_sent": {"type": "boolean", "description": "Inclure les blocs déjà envoyés", "default": False}},
+              required=["route_type"]),
             t("read_notes", "Mémoire du coach : objectifs de travail, suivi blessures, conseils déjà donnés.",
               {"section": {"type": "string", "description": "Section, ou 'all'",
                            "enum": NOTE_SECTIONS + ["all"], "default": "all"}}),
@@ -438,6 +501,7 @@ class CoachTools:
             "- get_grade_pyramid : sa distribution par cotation.",
             "- get_style_breakdown : répartition par type de prise/mouvement (forces/faiblesses).",
             "- get_boulder : détail d'un bloc précis (son id est dans la conversation).",
+            "- find_boulders : trouver des blocs au mur par type de prise/mouvement (crimp → Arquée, pinch → Pince, sloper → Plat). Vise sa couleur de niveau (get_profile) et donne le lien de chaque bloc proposé.",
             "- read_notes / write_notes : ta mémoire (conseils déjà donnés, suivi blessures, focus en cours). 1-3 lignes par section.",
             "- read_plan : les plans déjà enregistrés. Appelle-le AVANT de construire du training pour ne pas répéter ni contredire.",
             "- save_plan : dès que tu définis une séance concrète (ou un programme), enregistre-la (title + blocks requis). Même program_title pour les séances d'un même programme.",

@@ -152,6 +152,61 @@ def test_save_plan_turns_numbers_into_text(tmp_path):
     assert (block.reps, block.sets, block.notes) == ("5", 3, "")
 
 
+PINCH = 13
+FUTURE, PAST = "2999-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"
+
+
+@pytest.fixture
+def wall(tmp_path):
+    """Boulders on and off the wall, one already sent by the user."""
+    db_path = tmp_path / "climbing.db"
+    db = BoulderDB(db_path)
+    now = _now_iso()
+    for bid, gym, color, types, closed in [
+        ("open_pinch", "arkose/nation", 6, [PINCH], FUTURE),
+        ("nodate_pinch", "arkose/montmartre", 7, [PINCH, CORE], None),
+        ("closed_pinch", "arkose/nation", 6, [PINCH], PAST),
+        ("sent_pinch", "arkose/nation", 6, [PINCH], FUTURE),
+        ("open_crimp", "arkose/nation", 6, [CRIMP], FUTURE),
+    ]:
+        db.upsert_boulder(Boulder(bid, gym, "2", holds_color=color, boulder_num=12,
+                                  route_types=types, closed_at=closed), now)
+    db.record_ascent("sent_pinch", USER, "send", now)
+    db.close()
+    coach = make_coach(tmp_path, db_path)
+    yield coach
+    coach.close()
+
+
+def test_find_boulders_lists_open_unsent_boulders_of_a_type(wall):
+    out = CoachTools(wall).find_boulders(route_type="Pince")
+    assert "open_pinch" in out and "nodate_pinch" in out
+    assert "closed_pinch" not in out and "sent_pinch" not in out and "open_crimp" not in out
+    assert "plus.arkose.com/nation?b=open_pinch" in out
+
+
+def test_find_boulders_filters_by_gym_color_and_can_include_sent(wall):
+    tools = CoachTools(wall)
+    assert "nodate_pinch" not in tools.find_boulders(route_type="Pince", gym="arkose/nation")
+    assert "open_pinch" not in tools.find_boulders(route_type="Pince", color="noir")
+    assert "sent_pinch" in tools.find_boulders(route_type="Pince", include_sent=True)
+
+
+def test_find_boulders_rejects_unknown_values(wall):
+    tools = CoachTools(wall)
+    assert "Type inconnu" in tools.find_boulders(route_type="Réglette")
+    assert "Gym inconnue" in tools.find_boulders(route_type="Pince", gym="arkose/nope")
+    assert "Couleur inconnue" in tools.find_boulders(route_type="Pince", color="rose")
+    assert "Aucun bloc" in tools.find_boulders(route_type="Souplesse")
+
+
+def test_find_boulders_is_exposed_to_the_agent(wall):
+    tools = CoachTools(wall)
+    names = [s["function"]["name"] for s in tools.schemas]
+    assert "find_boulders" in names and "find_boulders" in tools.tool_map
+    assert "find_boulders" in tools.system_prompt()
+
+
 def test_get_profile_lists_active_injuries_only(tmp_path):
     coach = make_coach(tmp_path)
     coach.profile = ClimberProfile.from_dict({
